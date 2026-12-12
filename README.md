@@ -10,7 +10,7 @@ This README is a living document. It is written **milestone by milestone**: ever
 
 | Milestone | Title | Status |
 | --------- | ----- | ------ |
-| M1 | Radar fundamentals and waveform generation | In progress |
+| M1 | Radar fundamentals and waveform generation | Complete |
 | M2 | Target and channel simulation | Planned |
 | M3 | Receiver and matched filtering | Planned |
 | M4 | Doppler processing | Planned |
@@ -372,3 +372,574 @@ pytest                             # run the test suite
 # Milestone log
 
 Each milestone below is appended when it is completed.
+
+- [Milestone 1: Radar fundamentals and waveform generation](#milestone-1--radar-fundamentals-and-waveform-generation)
+
+---
+
+# Milestone 1 — Radar fundamentals and waveform generation
+
+**Deliverable:** a working radar transmitter that produces a complex baseband LFM pulse and a coherent 64-pulse train, with the derived radar limits, plots and automated tests.
+
+| Item | Value |
+| ---- | ----- |
+| Code | `configs/radar_config.py`, `src/radar/transmitter/waveform.py`, `src/radar/visualization/signal_plots.py` |
+| Entry point | `scripts/run_waveform_demo.py` |
+| Tests | `tests/test_config.py`, `tests/test_waveform.py` (28 tests, all passing) |
+| Figures | `results/figures/m1_*.png` |
+
+## M1.0 Learning roadmap
+
+The sub-topics are ordered so that each one only uses ideas from the ones before it:
+
+1. **Complex baseband (IQ) signals.** Everything later is written as complex numbers, so we start with why.
+2. **Pulse radar timing.** PRI, PRF, duty cycle, maximum range and blind range. This fixes the time structure the waveform must fit into.
+3. **Why a chirp? Range resolution and pulse compression.** The motivation for choosing LFM instead of a plain pulse.
+4. **The LFM chirp.** Phase, instantaneous frequency and chirp rate, derived from the requirement "frequency grows linearly".
+5. **Sampling the chirp.** Turning the continuous formula into the array our code generates.
+6. **Spectrum of the chirp.** Checks that the signal really occupies a band of width $B$.
+7. **Pulse train and the data matrix.** Repeating the pulse so that Doppler can be measured later (M4).
+8. **Autocorrelation: a preview of pulse compression.** A first check that the waveform has the property we chose it for. The full matched filter is derived in M3.
+
+Sub-topics 1 to 3 explain the need, 4 to 7 build the waveform, and 8 validates it.
+
+---
+
+## M1.1 Complex baseband (IQ) signals
+
+**Problem it solves.** The radar carrier is 10 GHz, but the information (the pulse shape and its delay) only occupies about 20 MHz around it. Sampling the carrier directly would need more than 20 GS/s. Complex baseband removes the carrier and keeps only the part that carries information.
+
+**Terms.**
+- *Carrier* $f_c$: the high-frequency sinusoid that is transmitted, here 10 GHz.
+- *Baseband*: the signal after shifting its band down to be centred on 0 Hz.
+- *I and Q*: the in-phase (real) and quadrature (imaginary) parts of the complex baseband signal.
+- *Complex envelope* $s(t)=I(t)+jQ(t)$: the complex baseband signal.
+
+**Formula and derivation.** The real signal on the antenna is
+
+$$
+x(t) = \operatorname{Re}\{\, s(t)\, e^{j2\pi f_c t} \,\}
+$$
+
+Write $s(t)=I(t)+jQ(t)$ and use $e^{j\theta}=\cos\theta + j\sin\theta$ with $\theta = 2\pi f_c t$:
+
+$$
+\begin{aligned}
+x(t) &= \operatorname{Re}\{(I + jQ)(\cos\theta + j\sin\theta)\} \\
+     &= \operatorname{Re}\{ I\cos\theta + jI\sin\theta + jQ\cos\theta - Q\sin\theta \} \\
+     &= I(t)\cos(2\pi f_c t) - Q(t)\sin(2\pi f_c t)
+\end{aligned}
+$$
+
+So the antenna signal is built from two baseband signals $I$ and $Q$ riding on a cosine and a (negative) sine carrier. In the frequency domain, with $S(f)$ the spectrum of $s(t)$:
+
+$$
+X(f) = \tfrac{1}{2}\left[\, S(f-f_c) + S^{*}(-f-f_c) \,\right]
+$$
+
+The first term is $S(f)$ moved up to $+f_c$, the second is its mirror image at $-f_c$. Both carry the same information, so we keep only $S(f)$. Since $S(f)$ is nonzero only for $|f|\le B/2$, complex samples at rate $f_s \ge B$ are enough, while a real passband signal would need $f_s \ge 2(f_c + B/2)$.
+
+**Plain-English meaning and tiny example.**
+- A complex signal can have a spectrum on one side only. A tone $e^{j2\pi (5\,\text{MHz})\,t}$ has energy only at $+5$ MHz, whereas the real $\cos(2\pi (5\,\text{MHz})\,t)$ has energy at both $+5$ and $-5$ MHz. That sign information is what lets a radar later tell an approaching target (positive Doppler) from a receding one (negative Doppler).
+- Our numbers: complex baseband needs $f_s \ge 20$ MHz (we use 40 MS/s), while direct passband sampling would need $2(10\,\text{GHz}+10\,\text{MHz}) = 20.02$ GS/s, about 500 times more.
+- Check with the tone: at $f_s=40$ MHz the 5 MHz tone advances its phase by $2\pi\cdot 5/40=\pi/4$ per sample.
+
+**Sanity checks.**
+- *Power:* $\lvert s\rvert^2 = I^2+Q^2$. For our chirp this must equal 1 at every sample. The test `test_constant_modulus` confirms $\lvert s\rvert = 1$ to $10^{-12}$. Agreed.
+- *Second method:* expanding $\operatorname{Re}\{se^{j\theta}\}$ by hand (above) and by the identity $\operatorname{Re}\{z\}=(z+z^*)/2$ both give the same $I\cos\theta - Q\sin\theta$ form. Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,x(t)=I(t)\cos(2\pi f_c t)-Q(t)\sin(2\pi f_c t),\qquad s(t)=I(t)+jQ(t),\qquad f_s \ge B\,}
+$$
+
+---
+
+## M1.2 Pulse radar timing
+
+**Problem it solves.** A monostatic radar uses one antenna for transmitting and receiving, so it must alternate: send a short pulse, then listen for echoes, then send the next pulse. We need to know what this does to the ranges we can see.
+
+**Terms.**
+- *Pulse width* $T$: how long one pulse lasts (10 us).
+- *PRI*: pulse repetition interval, the time from the start of one pulse to the start of the next.
+- *PRF*: pulse repetition frequency, the number of pulses per second.
+- *Duty cycle*: the fraction of time the radar is transmitting.
+- *Fast time*: time measured inside one PRI (gives range).
+- *Slow time*: the pulse index $m$, i.e. time measured from pulse to pulse (gives Doppler).
+- *CPI*: coherent processing interval, the group of pulses processed together (64 pulses).
+
+**Formulas and derivation.**
+
+$$
+T_{PRI} = \frac{1}{PRF}, \qquad \text{duty cycle} = \frac{T}{T_{PRI}} = T\cdot PRF
+$$
+
+An echo from a target at range $R$ travels to the target and back, a distance $2R$, at speed $c$:
+
+$$
+\tau = \frac{2R}{c}
+$$
+
+*Maximum unambiguous range.* The echo must come back before the next pulse is sent, otherwise we cannot tell which pulse it belongs to. So $\tau < T_{PRI}$:
+
+$$
+\frac{2R_{\max}}{c} = T_{PRI}
+\;\Rightarrow\;
+R_{\max} = \frac{c\,T_{PRI}}{2} = \frac{c}{2\,PRF}
+$$
+
+*Blind range.* While the transmitter is on, the receiver cannot listen. An echo that arrives during the pulse is lost, so we need $\tau \ge T$:
+
+$$
+\frac{2R_{\min}}{c} = T
+\;\Rightarrow\;
+R_{\min} = \frac{c\,T}{2}
+$$
+
+**Plain-English meaning and tiny numerical example.**
+
+| Quantity | Calculation | Value |
+| -------- | ----------- | ----- |
+| PRI | $1/5000$ | 200 us |
+| Duty cycle | $10\,\mu s/200\,\mu s$ | 5 % |
+| $R_{\max}$ | $3\times10^{8}/(2\cdot 5000)$ | 30 km |
+| $R_{\min}$ | $3\times10^{8}\cdot 10^{-5}/2$ | 1.5 km |
+| CPI | $64 \times 200\,\mu s$ | 12.8 ms |
+
+Range ambiguity example: a target at $R = 35$ km has $\tau = 2(35000)/(3\times10^{8}) = 233.3\ \mu s$. That is $33.3\ \mu s$ after the next pulse was sent, so it appears at $c(33.3\ \mu s)/2 = 5$ km. The radar would report 5 km, 30 km too close.
+
+**Sanity checks.**
+- The demonstration targets at 2, 5 and 8 km all lie between $R_{\min}=1.5$ km and $R_{\max}=30$ km, so none is blind or ambiguous. Agreed.
+- *Limiting case and trade-off:* lowering the PRF raises $R_{\max}$, but it lowers the Doppler limit $v_{\max}=\lambda PRF/4$ (derived in the README introduction). Multiplying the two removes PRF:
+
+$$
+R_{\max}\,v_{\max} = \frac{c}{2\,PRF}\cdot\frac{\lambda\,PRF}{4} = \frac{c\,\lambda}{8}
+$$
+
+  With our numbers: $30000 \times 37.5 = 1.125\times10^{6}$ and $c\lambda/8 = 3\times10^{8}\cdot 0.03/8 = 1.125\times10^{6}$. Agreed. This is the classic range-Doppler ambiguity trade-off: no PRF makes both limits large.
+
+**Key result.**
+
+$$
+\boxed{\,R_{\max}=\frac{c}{2\,PRF}=30\ \text{km},\qquad R_{\min}=\frac{cT}{2}=1.5\ \text{km},\qquad R_{\max}v_{\max}=\frac{c\lambda}{8}\,}
+$$
+
+---
+
+## M1.3 Why a chirp? Range resolution and pulse compression
+
+**Problem it solves.** We want two things that seem to conflict:
+1. A *long* pulse, because detection depends on the pulse energy $E \propto T$ (more energy, easier to see a weak echo in noise).
+2. A *fine range resolution*, which seems to need a *short* pulse.
+
+**Terms.**
+- *Range resolution* $\Delta R$: the smallest range separation at which two targets can still be told apart.
+- *Pulse compression*: transmitting a long coded pulse and processing the echo so that it behaves like a very short pulse.
+- *Time-bandwidth product* $BT$: bandwidth times pulse width, a measure of how much compression is possible.
+
+**Derivation.** Two echoes overlap and merge if they arrive closer in time than the shortest feature the signal can show. A signal of bandwidth $B$ cannot have features shorter than about $1/B$, so the echoes are separable when
+
+$$
+\Delta\tau \gtrsim \frac{1}{B}
+$$
+
+Two targets separated by $\Delta R$ produce echoes separated by $\Delta\tau = 2\Delta R/c$ (the round-trip factor again). Substituting:
+
+$$
+\frac{2\,\Delta R}{c} = \frac{1}{B}
+\;\Rightarrow\;
+\Delta R = \frac{c}{2B}
+$$
+
+For a plain rectangular pulse the bandwidth is roughly $B\approx 1/T$, so $\Delta R = cT/2$: resolution is tied to pulse length, hence the conflict. If instead we **modulate** the pulse so that its bandwidth is much larger than $1/T$, resolution is set by $B$ and energy by $T$, independently. A linear frequency sweep is the simplest such modulation.
+
+**Plain-English meaning and tiny example.**
+- Plain 10 us pulse: $\Delta R = cT/2 = 1500$ m.
+- LFM pulse with the same 10 us length and $B = 20$ MHz: $\Delta R = c/(2B) = 7.5$ m.
+- The improvement factor is the time-bandwidth product:
+
+$$
+\frac{cT/2}{c/(2B)} = BT = (20\times10^{6})(10\times10^{-6}) = 200
+$$
+
+**Sanity check (limiting case).** If $BT=1$ (a plain pulse, $B=1/T$), then $c/(2B) = cT/2$, so the LFM formula reduces to the plain-pulse result. Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,\Delta R=\frac{c}{2B}=7.5\ \text{m},\qquad \text{compression ratio}=BT=200\,}
+$$
+
+---
+
+## M1.4 The LFM chirp: phase and instantaneous frequency
+
+**Problem it solves.** We need an actual formula for a pulse whose frequency moves linearly across the band $B$ during the time $T$.
+
+**Terms.**
+- *Instantaneous frequency* $f(t)$: how fast the phase is turning at time $t$, defined by $f(t)=\frac{1}{2\pi}\frac{d\varphi}{dt}$.
+- *Chirp rate* $k$: how fast the frequency changes, in Hz per second.
+- *Up-chirp / down-chirp*: frequency increasing / decreasing with time.
+
+**Derivation.** The pulse is centred on $t=0$, lasts $T$, and the frequency must sweep from $-B/2$ to $+B/2$. A straight line through those end points is
+
+$$
+f(t) = k\,t, \qquad k = \frac{B}{T}, \qquad -\frac{T}{2}\le t < \frac{T}{2}
+$$
+
+Check the end points: $f(\pm T/2) = \pm kT/2 = \pm B/2$. Good.
+
+The phase is the integral of the frequency (from $f = \frac{1}{2\pi}\frac{d\varphi}{dt}$ we get $\varphi(t) = 2\pi\int f\,dt$):
+
+$$
+\varphi(t) = 2\pi\int_{0}^{t} k\,t'\,dt' = 2\pi k\,\frac{t^{2}}{2} = \pi k\,t^{2}
+$$
+
+(the integration constant is set to zero, an arbitrary choice of starting phase). Therefore the complex baseband pulse is
+
+$$
+s(t) = \exp\!\left(j\pi k\,t^{2}\right) = \cos(\pi k t^2) + j\sin(\pi k t^2), \qquad -\frac{T}{2}\le t<\frac{T}{2}
+$$
+
+Verify by differentiating: $\frac{d\varphi}{dt} = 2\pi k t$, so $f = \frac{1}{2\pi}\cdot 2\pi k t = kt$. Matches the requirement. For a down-chirp use $-k$.
+
+Because $\lvert e^{j\varphi}\rvert = 1$ the magnitude is constant: $I^2+Q^2=\cos^2+\sin^2 = 1$.
+
+**Plain-English meaning and tiny numerical example.**
+- $k = 20\times10^{6}/10\times10^{-6} = 2\times10^{12}$ Hz/s, which is 2 MHz of sweep per microsecond.
+- At $t = 3\ \mu s$: frequency $f = (2\times10^{12})(3\times10^{-6}) = 6$ MHz; phase $\varphi = \pi(2\times10^{12})(3\times10^{-6})^2 = 18\pi$ rad.
+- The waveform plot shows the effect: near $t=0$ the frequency is near 0 so $I$ and $Q$ change slowly, and towards the pulse edges they oscillate faster (up to 10 MHz).
+
+**Sanity checks.**
+- *Second method (numerical):* we compute the instantaneous frequency from the generated samples as the phase difference between consecutive samples, $f \approx \Delta\varphi\, f_s/2\pi$. For a quadratic phase this difference is exactly the midpoint slope: $\Delta\varphi = \pi k (t_1^2 - t_0^2) = \pi k (t_1-t_0)(t_1+t_0) = 2\pi k\, t_{mid}/f_s$, so $f = k\,t_{mid}$. The test `test_instantaneous_frequency_is_linear_with_slope_k` confirms this to a relative error of $10^{-9}$. Agreed.
+- *End points:* the measured frequency starts at $-9.975$ MHz and ends at $+9.925$ MHz. These are $k\,t_{mid}$ of the first and last sample pair, and the small asymmetry is because the sample grid runs from $-T/2$ to $T/2 - 1/f_s$. Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,s(t)=e^{\,j\pi k t^{2}},\quad f(t)=kt,\quad k=\frac{B}{T}=2\times10^{12}\ \text{Hz/s}\,}
+$$
+
+---
+
+## M1.5 Sampling the chirp
+
+**Problem it solves.** A computer stores a finite list of numbers, so the continuous pulse has to be sampled without losing information.
+
+**Terms.**
+- *Sampling frequency* $f_s$: samples per second (40 MS/s).
+- *Aliasing*: a frequency above the Nyquist limit appearing as a wrong, lower frequency.
+- *Oversampling factor*: $f_s/B$.
+
+**Derivation.** The number of samples in one pulse and the sample times are
+
+$$
+N = f_s\,T = (40\times10^{6})(10\times10^{-6}) = 400, \qquad
+t_n = \frac{n}{f_s} - \frac{T}{2}, \qquad n = 0,1,\dots,N-1
+$$
+
+$$
+s[n] = \exp\!\left(j\pi k\, t_n^{2}\right)
+$$
+
+No aliasing requires the highest frequency in the signal to stay inside the sampled band. For complex samples the band is $(-f_s/2, f_s/2]$ and the signal's highest frequency magnitude is $B/2$:
+
+$$
+\frac{B}{2} \le \frac{f_s}{2} \;\Rightarrow\; f_s \ge B
+$$
+
+Equivalently, the phase must advance by less than $\pi$ per sample. The largest phase step is at the pulse edge, where $f = B/2$:
+
+$$
+\Delta\varphi_{\max} = 2\pi\,\frac{B/2}{f_s} = 2\pi\cdot\frac{10\times10^{6}}{40\times10^{6}} = \frac{\pi}{2} < \pi
+$$
+
+**Plain-English meaning and tiny example.**
+- We have 2 samples per $1/B$, so the oversampling factor is $f_s/B = 2$.
+- The sample spacing in range is $c/(2f_s) = 3.75$ m, so each 7.5 m resolution cell is covered by 2 range samples.
+- The code refuses $f_s<B$ and refuses a non-integer $f_sT$ (with `ValueError`).
+
+**Sanity checks.**
+- *Limiting case:* if $f_s = B$ the maximum phase step becomes $\pi$, the edge of the allowed range. Below that, phase unwrapping would fail and the measured frequency would fold back. Our value $\pi/2$ leaves a safety margin of a factor of two. Agreed.
+- *Second method:* the measured frequency (from unwrapped phase) rises monotonically from $-9.975$ to $+9.925$ MHz with no jumps, which is only possible if no step exceeded $\pi$. Agreed (`test_frequency_sweeps_minus_to_plus_half_bandwidth`).
+
+**Key result.**
+
+$$
+\boxed{\,N=f_sT=400,\qquad f_s\ge B,\qquad \Delta\varphi_{\max}=\frac{\pi B}{f_s}=\frac{\pi}{2}\,}
+$$
+
+---
+
+## M1.6 Spectrum of the chirp
+
+**Problem it solves.** We chose the chirp to occupy a bandwidth $B$. The spectrum tells us whether the generated signal really does, and how its energy is spread.
+
+**Terms.**
+- *Spectrum* $S(f)$: the Fourier transform of the pulse, $S(f)=\int s(t)e^{-j2\pi f t}dt$.
+- *Fresnel ripple*: the small ripples in the in-band spectrum caused by the sudden start and end of the pulse.
+- *Parseval's theorem*: the energy in time equals the energy in frequency, $\int \lvert s\rvert^2 dt = \int \lvert S\rvert^2 df$.
+
+**Derivation.**
+
+$$
+S(f) = \int_{-T/2}^{T/2} e^{\,j\pi k t^{2}}\; e^{-j2\pi f t}\,dt
+= \int_{-T/2}^{T/2} e^{\,j\left(\pi k t^{2} - 2\pi f t\right)}\,dt
+$$
+
+Complete the square in the exponent:
+
+$$
+\pi k t^{2} - 2\pi f t
+= \pi k\left(t^{2} - \frac{2f}{k}\,t\right)
+= \pi k\left(t - \frac{f}{k}\right)^{2} - \frac{\pi f^{2}}{k}
+$$
+
+Substituting back, and pulling out the part that does not depend on $t$:
+
+$$
+S(f) = e^{-j\pi f^{2}/k}\int_{-T/2}^{T/2} e^{\,j\pi k\,(t - f/k)^{2}}\,dt
+$$
+
+The remaining integral is a Fresnel integral. Its value is controlled by whether the point $t = f/k$ (where the integrand stops oscillating) lies inside the integration interval:
+
+- If $\lvert f/k\rvert < T/2$, i.e. $\lvert f\rvert < kT/2 = B/2$, the integrand's slowly varying region is inside the interval. For $BT \gg 1$ the rest of the integral nearly cancels out, and the integral is approximately the full Fresnel value $\int_{-\infty}^{\infty} e^{j\pi k u^{2}}du = \dfrac{e^{j\pi/4}}{\sqrt{k}}$.
+- If $\lvert f\rvert > B/2$ the point lies outside, only oscillating parts remain and the integral is small.
+
+Therefore
+
+$$
+\lvert S(f)\rvert^{2} \approx \frac{1}{k} = \frac{T}{B} \quad \text{for } \lvert f\rvert < \frac{B}{2}, \qquad \text{small otherwise}
+$$
+
+**Plain-English meaning and tiny example.** The chirp spends $1/k$ seconds in each hertz of its sweep, so each hertz of the band receives the same energy $1/k = T/B$. That is why the spectrum is flat. For our numbers $T/B = 10^{-5}/(2\times10^{7}) = 5\times10^{-13}$ J/Hz per unit amplitude squared.
+
+**Sanity checks.**
+- *Parseval (second method):* energy in frequency $\approx \frac{T}{B}\cdot B = T$, and energy in time is $\int \lvert s\rvert^2 dt = 1\cdot T = T$. They match. Agreed. (The test `test_pulse_train_energy_scales_with_number_of_pulses` checks the time-domain energy sample by sample.)
+- *Measured flatness:* inside 90 % of the nominal band the spectrum stays within 2.75 dB of its peak (Fresnel ripple), and outside 120 % of the band it is below $-19$ dB. Agreed (`test_spectrum_is_flat_in_band_and_low_out_of_band`).
+- *Measured bandwidth:* 90 % of the energy lies in 17.8 MHz, 95 % in 18.7 MHz and 99 % in 20.6 MHz, i.e. $1.03\,B$. Agreed with $B=20$ MHz. The small excess and the ripple are finite-$BT$ effects that shrink as $BT$ grows.
+
+**Key result.**
+
+$$
+\boxed{\,\lvert S(f)\rvert^{2}\approx\frac{T}{B}\ \ (\lvert f\rvert<B/2),\qquad S(f)=e^{-j\pi f^{2}/k}\int_{-T/2}^{T/2}e^{\,j\pi k(t-f/k)^{2}}dt\,}
+$$
+
+---
+
+## M1.7 Pulse train and the data matrix
+
+**Problem it solves.** One pulse gives range. To measure Doppler (velocity) we need to watch how the echo's phase changes from pulse to pulse, so the radar transmits many identical pulses, with the same starting phase each time. This is called a *coherent* pulse train.
+
+**Terms.**
+- *Coherent*: every pulse starts with the same phase, so phase changes in the echoes come from the target only.
+- *Data matrix* $X[m,n]$: row $m$ is the PRI number (slow time), column $n$ the sample inside the PRI (fast time).
+
+**Construction.** One row is the pulse followed by zeros (the listening window):
+
+$$
+x_m[n] = \begin{cases} s[n], & 0 \le n < N \\ 0, & N \le n < N_{PRI}\end{cases},
+\qquad N_{PRI} = \frac{f_s}{PRF} = 8000
+$$
+
+All 64 rows are identical, giving a matrix of size $64\times 8000$. Flattening it row by row, `train.ravel()`, gives the continuous transmitted stream, in which pulse $m$ starts at sample $m\,N_{PRI}$, i.e. at time $m\cdot 200\ \mu s$.
+
+**Numerical example.**
+- Matrix size: $64\times 8000 = 512{,}000$ complex samples, about 8.2 MB in double precision.
+- Transmitted energy: $64\times 400 = 25{,}600$ (unit amplitude), $64$ times that of one pulse.
+- Radar is on for 400 of every 8000 samples: duty cycle $400/8000 = 5\%$.
+
+**Sanity checks.**
+- Pulse start positions are exactly $0, 8000, 16000, \dots$ samples (`test_pulse_train_pulse_starts_are_one_pri_apart`). Agreed.
+- Every row equals the pulse followed by exact zeros (`test_pulse_train_rows_are_identical_pulse_then_zeros`). Agreed.
+- Total energy equals $64\times$ the single-pulse energy (`test_pulse_train_energy_scales_with_number_of_pulses`). Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,X \in \mathbb{C}^{64\times 8000},\qquad x_m[n]=s[n]\ \text{for}\ n<400,\ \ 0\ \text{otherwise}\,}
+$$
+
+---
+
+## M1.8 Autocorrelation: a preview of pulse compression
+
+**Problem it solves.** In M1.3 we claimed the chirp can behave like a very short pulse of width about $1/B$. This is the check of that claim. The full receiver (matched filter) is derived in M3. Here we only examine the waveform's autocorrelation, because the matched filter output for a single echo is exactly this function.
+
+**Terms.**
+- *Autocorrelation* $R(\tau)=\int s(t)\,s^{*}(t-\tau)\,dt$: how much the pulse resembles a delayed copy of itself.
+- *Mainlobe*: the central peak. *Sidelobes*: the smaller peaks beside it.
+- *Peak sidelobe level (PSL)*: height of the largest sidelobe relative to the mainlobe, in dB.
+- $\operatorname{sinc}(x)=\sin(\pi x)/(\pi x)$.
+
+**Derivation.** Take $\tau \ge 0$. The two pulses overlap for $t\in[-T/2+\tau,\ T/2]$, a length of $T-\tau$. Inside the overlap:
+
+$$
+s(t)\,s^{*}(t-\tau) = e^{j\pi k t^{2}}\,e^{-j\pi k (t-\tau)^{2}}
+= e^{\,j\pi k\left(t^{2} - t^{2} + 2t\tau - \tau^{2}\right)}
+= e^{-j\pi k\tau^{2}}\; e^{\,j2\pi k\tau\, t}
+$$
+
+The $t^2$ terms cancel, leaving a plain complex exponential in $t$. Integrating over the overlap, whose centre is $t_c$ and length is $L=T-\tau$:
+
+$$
+R(\tau) = e^{-j\pi k\tau^{2}}\int_{t_c-L/2}^{t_c+L/2} e^{\,j2\pi k\tau\, t}\,dt
+= e^{-j\pi k\tau^{2}}\, e^{\,j2\pi k\tau\, t_c}\; L\,\operatorname{sinc}(k\tau L)
+$$
+
+Taking the magnitude (the phase factors have magnitude 1) and using symmetry for $\tau<0$:
+
+$$
+\lvert R(\tau)\rvert = (T-\lvert\tau\rvert)\,\Big\lvert \operatorname{sinc}\!\big(k\tau\,(T-\lvert\tau\rvert)\big)\Big\rvert
+\;\approx\; T\,\big\lvert\operatorname{sinc}(B\tau)\big\rvert \quad (\lvert\tau\rvert \ll T)
+$$
+
+where the approximation uses $k\tau T = B\tau$.
+
+**Plain-English meaning and tiny numerical example.**
+- The peak is at $\tau=0$ and its first null is at $B\tau = 1$, i.e. $\tau = 1/B = 50$ ns. Compare that with the 10 us pulse: the pulse has been "compressed" by the factor $10\ \mu s/50\ \text{ns} = 200 = BT$.
+- In range, 50 ns corresponds to $c\cdot 50\,\text{ns}/2 = 7.5$ m, which is the resolution $\Delta R$ from M1.3.
+- The first sidelobe of a sinc is about $-13.3$ dB. Such sidelobes can hide weak targets next to strong ones; windowing, which reduces them at the cost of a wider mainlobe, is a later topic.
+
+**Sanity checks.** We compare the exact formula $\lvert R\rvert/T$ with the autocorrelation computed from the generated samples. At $f_s = 40$ MS/s the lag steps are $25$ ns, i.e. $B\tau = 0.5, 1.0, 1.5,\dots$:
+
+| Lag (samples) | $B\tau$ | Theory $\lvert\operatorname{sinc}(B\tau)\rvert$ | Measured |
+| ------------- | ------- | ------------------------------------------------ | -------- |
+| 0 | 0 | 1 | 1.0000 |
+| 1 | 0.5 | $2/\pi = 0.6366$ | 0.6366 |
+| 2 | 1.0 | 0 (first null) | 0.0050 |
+| 3 | 1.5 | $2/(3\pi) = 0.2122$ | 0.2121 |
+
+The measured values agree with the analytical ones. The small value 0.005 at the null comes from the factor $(T-\tau)$ and the finite pulse length. The sampled peak sidelobe is $20\log_{10}(0.2121) = -13.5$ dB, a little lower than the continuous $-13.3$ dB because the 25 ns lag grid does not land exactly on the sidelobe peak. Agreed (`test_autocorrelation_mainlobe_width_is_one_over_B`, `test_peak_sidelobe_is_about_minus_13_dB`).
+
+**Key result.**
+
+$$
+\boxed{\,\lvert R(\tau)\rvert=(T-\lvert\tau\rvert)\,\big\lvert\operatorname{sinc}\!\big(k\tau(T-\lvert\tau\rvert)\big)\big\rvert\approx T\,\lvert\operatorname{sinc}(B\tau)\rvert,\quad \text{first null at }\tau=\tfrac{1}{B}=50\ \text{ns}\,}
+$$
+
+---
+
+## M1.9 Implementation
+
+**Configuration.** `configs/radar_config.py` defines the frozen dataclass `RadarConfig` (all inputs in SI units) and the instance `DEFAULT_CONFIG`. It validates inputs (positive values, $f_s \ge B$, $T < T_{PRI}$, integer sample counts) and exposes every derived quantity from this README as a property: `wavelength`, `pri`, `chirp_rate`, `time_bandwidth_product`, `duty_cycle`, `cpi`, `samples_per_pulse`, `samples_per_pri`, `range_resolution`, `max_unambiguous_range`, `min_range`, `max_unambiguous_velocity`, `doppler_resolution`, `velocity_resolution`. `cfg.summary()` prints them as a table.
+
+**Waveform functions** (`src/radar/transmitter/waveform.py`):
+
+| Function | Purpose |
+| -------- | ------- |
+| `lfm_chirp(bandwidth, pulse_width, fs, up=True, amplitude=1.0)` | One complex LFM pulse; returns the time axis and the samples |
+| `instantaneous_frequency(s, fs)` | Frequency from the unwrapped phase difference |
+| `single_pulse_in_pri(pulse, samples_per_pri)` | Pulse followed by zeros, one PRI long |
+| `pulse_train(pulse, pri, n_pulses, fs)` | The $64\times 8000$ slow-time by fast-time matrix |
+| `power_spectrum_db(s, fs)` | Zero-padded power spectrum in dB, peak normalised to 0 dB |
+| `occupied_bandwidth(s, fs, fraction)` | Width of the centred band that holds a given fraction of the energy |
+
+The library functions take explicit parameters rather than importing the configuration, so they stay reusable. Plot helpers live in `src/radar/visualization/signal_plots.py`.
+
+**Run it.**
+
+```bash
+python scripts/run_waveform_demo.py      # prints the parameter table, saves results/figures/m1_*.png
+pytest                                   # 28 tests
+```
+
+## M1.10 Validation summary
+
+| Test group | What it proves | Result |
+| ---------- | -------------- | ------ |
+| Derived limits (`test_config.py`) | $\Delta R=7.5$ m, $R_{\max}=30$ km, $v_{\max}=37.5$ m/s, $N=400$, $N_{PRI}=8000$, $k=2\times10^{12}$, $BT=200$, $R_{\min}=1.5$ km, duty 5 %, velocity resolution 1.172 m/s | Pass |
+| Input validation | $f_s<B$, pulse longer than PRI and non-integer sample counts are rejected; the config is immutable | Pass |
+| Constant modulus | $\lvert s\rvert=1$ at every sample, and amplitude scaling works | Pass |
+| Linear frequency law | Measured frequency equals $k\,t_{mid}$ ($10^{-9}$ relative error); sweeps $-B/2\to+B/2$; down-chirp has negative slope | Pass |
+| Spectrum | 99 % bandwidth 20.6 MHz (between $B$ and $1.1B$); in-band ripple below 4 dB; out-of-band below $-15$ dB | Pass |
+| Autocorrelation | Mainlobe first null at lag $1/B$ (2 samples); peak sidelobe $-13.5$ dB | Pass |
+| Pulse train | Shape $64\times 8000$; identical rows; pulse starts 8000 samples apart; energy $=64\times$ pulse energy | Pass |
+
+All 28 tests pass.
+
+## M1.11 Results
+
+| | |
+| --- | --- |
+| <img src="results/figures/m1_chirp_time_domain.png" alt="Chirp I, Q and magnitude" width="100%"> | <img src="results/figures/m1_instantaneous_frequency.png" alt="Instantaneous frequency" width="100%"> |
+| **Time domain.** $I$ and $Q$ oscillate faster towards the pulse edges while the magnitude stays 1. | **Instantaneous frequency.** The measured line lies on the theory $f=kt$, from $-10$ to $+10$ MHz. |
+| <img src="results/figures/m1_spectrum.png" alt="Chirp spectrum" width="100%"> | <img src="results/figures/m1_spectrogram.png" alt="Chirp spectrogram" width="100%"> |
+| **Spectrum.** Flat to within about 3 dB over $\pm B/2$ (dashed), with Fresnel ripple. | **Spectrogram.** The chirp is a straight diagonal ridge in time-frequency. |
+| <img src="results/figures/m1_pulse_train.png" alt="Pulse train" width="100%"> | <img src="results/figures/m1_autocorrelation.png" alt="Autocorrelation of the chirp" width="100%"> |
+| **Pulse train.** 10 us pulses every 200 us (first four of 64). | **Autocorrelation.** A narrow peak with first null at $\pm 1/B = \pm 50$ ns and sidelobes near $-13.5$ dB. |
+
+Printed parameter table for the default configuration:
+
+```
+Carrier frequency        : 10 GHz
+Wavelength               : 0.03 m
+Bandwidth                : 20 MHz
+Pulse width              : 10 us
+PRF / PRI                : 5 kHz / 200 us
+Pulses per CPI           : 64
+Sampling frequency       : 40 MHz
+Chirp rate k = B/T       : 2.000e+12 Hz/s
+Time-bandwidth product   : 200
+Duty cycle               : 5 %
+Samples per pulse / PRI  : 400 / 8000
+Range resolution         : 7.5 m
+Max unambiguous range    : 30 km
+Blind range (c*T/2)      : 1500 m
+Max unambiguous velocity : +/- 37.5 m/s
+Velocity resolution      : 1.172 m/s
+CPI duration             : 12.8 ms
+```
+
+## M1.12 Summary table of key results
+
+| Quantity | Formula | Value |
+| -------- | ------- | ----- |
+| Wavelength | $\lambda=c/f_c$ | 0.03 m |
+| PRI | $1/PRF$ | 200 us |
+| Duty cycle | $T\cdot PRF$ | 5 % |
+| Chirp rate | $k=B/T$ | $2\times10^{12}$ Hz/s |
+| Time-bandwidth product | $BT$ | 200 |
+| Samples per pulse | $f_sT$ | 400 |
+| Samples per PRI | $f_s/PRF$ | 8000 |
+| Range resolution | $c/(2B)$ | 7.5 m |
+| Max unambiguous range | $c/(2PRF)$ | 30 km |
+| Blind range | $cT/2$ | 1.5 km |
+| Max unambiguous velocity | $\lambda PRF/4$ | 37.5 m/s |
+| Velocity resolution | $\lambda PRF/(2N_p)$ | 1.172 m/s |
+| Compressed pulse width | $1/B$ | 50 ns |
+| Peak sidelobe (unweighted LFM) | $\approx -13.3$ dB | $-13.5$ dB measured |
+
+## M1.13 Formula sheet
+
+$$
+x(t)=\operatorname{Re}\{s(t)e^{j2\pi f_ct}\},\qquad
+s(t)=e^{\,j\pi kt^{2}},\ \ k=\frac{B}{T},\ \ f(t)=kt
+$$
+
+$$
+\tau=\frac{2R}{c},\qquad R_{\max}=\frac{c}{2\,PRF},\qquad R_{\min}=\frac{cT}{2},\qquad
+\Delta R=\frac{c}{2B},\qquad v_{\max}=\frac{\lambda\,PRF}{4}
+$$
+
+$$
+N=f_sT,\qquad f_s\ge B,\qquad \lvert S(f)\rvert^{2}\approx\frac{T}{B},\qquad
+\lvert R(\tau)\rvert\approx T\,\lvert\operatorname{sinc}(B\tau)\rvert
+$$
+
+## M1.14 Common mistakes and limitations
+
+**Common mistakes**
+- Forgetting the round-trip factor of 2 in $R=c\tau/2$ and $\Delta R = c/(2B)$.
+- Using $f_s \ge 2B$ for complex (IQ) samples. The complex baseband condition is $f_s \ge B$.
+- Making $T \ge T_{PRI}$, or $f_sT$ non-integer, so the pulse no longer fits the sample grid.
+- Taking the pulse width $T$ as the range resolution. That is true only for an unmodulated pulse. For LFM it is $c/(2B)$.
+- Measuring the frequency of a chirp with a spectrogram that removes the mean (`detrend`), which draws a false line at 0 Hz. This showed up in our first spectrogram and was fixed by switching detrending off.
+
+**Limitations of Milestone 1**
+- The waveform is ideal: no amplitude or phase errors, no hardware effects.
+- No noise, targets or channel yet, so nothing is detected. The only validation is against analytical properties of the waveform.
+- The sidelobes are unweighted, so the $-13.5$ dB sidelobes of the compressed pulse are the plain LFM value.
+
+**Next: Milestone 2 (target and channel simulation).** Using this transmitter, we will derive and implement the received signal $r(t)=\alpha\,s(t-\tau)e^{j2\pi f_Dt}+n(t)$: propagation delay, Doppler shift, attenuation, multiple targets and complex AWGN.
