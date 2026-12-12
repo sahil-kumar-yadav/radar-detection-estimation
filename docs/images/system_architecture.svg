@@ -1,0 +1,63 @@
+<svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="600" fill="#ffffff"/>
+
+  <!-- Config bar -->
+  <rect x="40" y="20" width="880" height="64" rx="8" fill="#eef2f7" stroke="#5b7184" stroke-width="1.5"/>
+  <text x="480" y="48" text-anchor="middle" font-size="16" font-weight="bold" fill="#1d2b36">Module 1 - Configuration and Scenario Management  (M1)</text>
+  <text x="480" y="70" text-anchor="middle" font-size="13" fill="#3b4a56">radar parameters, target definitions, SNR, random seed - single source of truth for every module</text>
+
+  <!-- Row 2 -->
+  <rect x="40" y="130" width="260" height="100" rx="8" fill="#e6f2ea" stroke="#4f8a64" stroke-width="1.5"/>
+  <text x="170" y="160" text-anchor="middle" font-size="15" font-weight="bold" fill="#17331f">Module 2 - Transmitter  (M1)</text>
+  <text x="170" y="184" text-anchor="middle" font-size="13" fill="#2c4a36">LFM chirp, pulse, pulse train</text>
+  <text x="170" y="204" text-anchor="middle" font-size="13" fill="#2c4a36">complex baseband IQ samples</text>
+
+  <rect x="350" y="130" width="260" height="100" rx="8" fill="#e6f2ea" stroke="#4f8a64" stroke-width="1.5"/>
+  <text x="480" y="160" text-anchor="middle" font-size="15" font-weight="bold" fill="#17331f">Module 3 - Target Model  (M2)</text>
+  <text x="480" y="184" text-anchor="middle" font-size="13" fill="#2c4a36">delay, Doppler, attenuation,</text>
+  <text x="480" y="204" text-anchor="middle" font-size="13" fill="#2c4a36">multiple targets</text>
+
+  <rect x="660" y="130" width="260" height="100" rx="8" fill="#e6f2ea" stroke="#4f8a64" stroke-width="1.5"/>
+  <text x="790" y="160" text-anchor="middle" font-size="15" font-weight="bold" fill="#17331f">Module 4 - Noise, Clutter  (M2, M7)</text>
+  <text x="790" y="184" text-anchor="middle" font-size="13" fill="#2c4a36">complex AWGN, variable SNR,</text>
+  <text x="790" y="204" text-anchor="middle" font-size="13" fill="#2c4a36">clutter, interference</text>
+
+  <line x1="300" y1="180" x2="348" y2="180" stroke="#444" stroke-width="2" marker-end="url(#arr)"/>
+  <line x1="610" y1="180" x2="658" y2="180" stroke="#444" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Row 3 (flows right to left) -->
+  <rect x="660" y="300" width="260" height="110" rx="8" fill="#fdf1e0" stroke="#b9822f" stroke-width="1.5"/>
+  <text x="790" y="330" text-anchor="middle" font-size="15" font-weight="bold" fill="#4a3210">Module 5 - Receiver  (M3, M4)</text>
+  <text x="790" y="354" text-anchor="middle" font-size="13" fill="#5e4520">matched filter, pulse compression,</text>
+  <text x="790" y="374" text-anchor="middle" font-size="13" fill="#5e4520">slow-time FFT, range-Doppler map</text>
+
+  <rect x="350" y="300" width="260" height="110" rx="8" fill="#fdf1e0" stroke="#b9822f" stroke-width="1.5"/>
+  <text x="480" y="330" text-anchor="middle" font-size="15" font-weight="bold" fill="#4a3210">Module 6 - Detection Engine  (M5)</text>
+  <text x="480" y="354" text-anchor="middle" font-size="13" fill="#5e4520">energy, matched-filter, Neyman-Pearson,</text>
+  <text x="480" y="374" text-anchor="middle" font-size="13" fill="#5e4520">CA-CFAR, OS-CFAR</text>
+
+  <rect x="40" y="300" width="260" height="110" rx="8" fill="#fdf1e0" stroke="#b9822f" stroke-width="1.5"/>
+  <text x="170" y="330" text-anchor="middle" font-size="15" font-weight="bold" fill="#4a3210">Module 7 - Estimation Engine  (M6)</text>
+  <text x="170" y="354" text-anchor="middle" font-size="13" fill="#5e4520">range, Doppler, velocity,</text>
+  <text x="170" y="374" text-anchor="middle" font-size="13" fill="#5e4520">MLE, bias, variance, CRLB</text>
+
+  <line x1="790" y1="230" x2="790" y2="298" stroke="#444" stroke-width="2" marker-end="url(#arr)"/>
+  <line x1="660" y1="355" x2="612" y2="355" stroke="#444" stroke-width="2" marker-end="url(#arr)"/>
+  <line x1="350" y1="355" x2="302" y2="355" stroke="#444" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Bottom bar -->
+  <rect x="40" y="480" width="880" height="80" rx="8" fill="#efe9f5" stroke="#7a5f96" stroke-width="1.5"/>
+  <text x="480" y="512" text-anchor="middle" font-size="16" font-weight="bold" fill="#2d1f3d">Module 8 - Performance Evaluation and Visualization  (M7, M8)</text>
+  <text x="480" y="536" text-anchor="middle" font-size="13" fill="#46335a">ROC, Pd, Pfa, RMSE, CRLB comparison, Monte Carlo, runtime benchmarks, range-Doppler plots, dashboard</text>
+
+  <line x1="170" y1="410" x2="170" y2="478" stroke="#444" stroke-width="2" marker-end="url(#arr)"/>
+  <line x1="480" y1="410" x2="480" y2="478" stroke="#444" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Legend -->
+  <text x="40" y="592" font-size="12" fill="#555">Green: signal generation and channel simulation.  Orange: receiver-side processing.  Purple: evaluation and presentation.</text>
+</svg>
