@@ -10,9 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# Speed of light, rounded to 3e8 m/s so that the textbook numbers used in the
-# README (7.5 m, 30 km, 37.5 m/s) come out exactly.
-SPEED_OF_LIGHT = 3.0e8
+from radar.constants import SPEED_OF_LIGHT  # 3e8 m/s (rounded, see radar/constants.py)
 
 
 @dataclass(frozen=True)

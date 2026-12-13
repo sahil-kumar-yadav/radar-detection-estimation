@@ -45,6 +45,30 @@ def lfm_chirp(
     return t, s
 
 
+def lfm_pulse_at(
+    u: np.ndarray,
+    bandwidth: float,
+    pulse_width: float,
+    up: bool = True,
+    amplitude: float = 1.0,
+) -> np.ndarray:
+    """Evaluate the LFM pulse at arbitrary times ``u`` measured from the pulse start.
+
+    The pulse occupies 0 <= u < T and equals ``lfm_chirp`` sample for sample when
+    u = n / fs. Because the chirp is an analytic formula, a *fractional* delay
+    is exact: evaluate at ``u = t - tau`` for any real ``tau`` (no interpolation).
+    Outside the pulse the value is 0.
+    """
+    u = np.asarray(u, dtype=float)
+    k = bandwidth / pulse_width
+    if not up:
+        k = -k
+    eps = 1e-12  # s; guards the pulse edges against floating-point round-off
+    inside = (u >= -eps) & (u < pulse_width - eps)
+    s = amplitude * np.exp(1j * np.pi * k * (u - pulse_width / 2.0) ** 2)
+    return np.where(inside, s, 0.0)
+
+
 def instantaneous_frequency(s: np.ndarray, fs: float) -> np.ndarray:
     """Instantaneous frequency of a complex signal from its unwrapped phase.
 

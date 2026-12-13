@@ -3,6 +3,7 @@
 from .waveform import (
     instantaneous_frequency,
     lfm_chirp,
+    lfm_pulse_at,
     occupied_bandwidth,
     power_spectrum_db,
     pulse_train,
@@ -12,6 +13,7 @@ from .waveform import (
 __all__ = [
     "instantaneous_frequency",
     "lfm_chirp",
+    "lfm_pulse_at",
     "occupied_bandwidth",
     "power_spectrum_db",
     "pulse_train",
