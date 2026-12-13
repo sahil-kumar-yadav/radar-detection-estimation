@@ -12,7 +12,7 @@ This README is a living document. It is written **milestone by milestone**: ever
 | --------- | ----- | ------ |
 | M1 | Radar fundamentals and waveform generation | Complete |
 | M2 | Target and channel simulation | Complete |
-| M3 | Receiver and matched filtering | Planned |
+| M3 | Receiver and matched filtering | Complete |
 | M4 | Doppler processing | Planned |
 | M5 | Statistical detection | Planned |
 | M6 | Parameter estimation | Planned |
@@ -375,6 +375,7 @@ Each milestone below is appended when it is completed.
 
 - [Milestone 1: Radar fundamentals and waveform generation](#milestone-1--radar-fundamentals-and-waveform-generation)
 - [Milestone 2: Target and channel simulation](#milestone-2--target-and-channel-simulation)
+- [Milestone 3: Receiver and matched filtering](#milestone-3--receiver-and-matched-filtering)
 
 ---
 
@@ -1463,3 +1464,547 @@ $$
 - Noise is white and Gaussian. There is no clutter or interference yet (planned for M7), and no receiver filtering.
 
 **Next: Milestone 3 (receiver and matched filtering).** We will derive the matched filter from the detection problem, implement pulse compression on this data, and check that echoes shrink from 1.5 km wide blocks to peaks about 7.5 m wide, located at the true ranges.
+
+---
+
+# Milestone 3 — Receiver and matched filtering
+
+**Deliverable:** a working range-detection chain. The noisy data matrix from Milestone 2 is pulse-compressed with a matched filter, peaks are located to a fraction of a sample, and converted to range. Range resolution, SNR gain, noise statistics, Doppler tolerance and sidelobe control are validated against analytical results.
+
+| Item | Value |
+| ---- | ----- |
+| Code | `src/radar/receiver/matched_filter.py`, `src/radar/receiver/range_processing.py`, `src/radar/visualization/receiver_plots.py` |
+| Entry point | `scripts/run_receiver_demo.py` |
+| Tests | `tests/test_matched_filter.py` (32 new tests; 98 in total, all passing) |
+| Figures | `results/figures/m3_*.png` |
+
+## M3.0 Learning roadmap
+
+1. **The detection problem and why we correlate.** The likelihood ratio for "known echo in noise" tells us what the receiver should compute.
+2. **The matched filter maximizes SNR.** A short Cauchy-Schwarz proof, and the gain it gives.
+3. **Implementing it and reading its output.** Sliding correlation, where the peak lands, and how it becomes range.
+4. **Pulse compression.** What the output looks like for an LFM echo (the autocorrelation of M1.8, now seen in the data).
+5. **Noise at the filter output.** Power, distribution and correlation of the noise, and the threshold it implies.
+6. **Range resolution and the delay estimate.** Mainlobe width, two-target separation, and sub-sample peak refinement.
+7. **Doppler tolerance and range-Doppler coupling.** What happens when the target is moving.
+8. **Sidelobes and windowing.** Why a strong target causes false peaks, and the cost of removing them.
+
+The order follows the receiver's logic: first *what to compute* (1, 2), then *how* (3), then *what comes out for the signal* (4, 7), *for the noise* (5), and finally *how good the result is* (6) and *how to improve it* (8).
+
+---
+
+## M3.1 The detection problem and why we correlate
+
+**Problem it solves.** After Milestone 2 the echo of a target is buried in noise and smeared over 400 samples. We need a rule that decides, as well as possible, whether an echo starting at a given sample is present. Rather than guess a rule, we derive it.
+
+**Terms.**
+- *Hypothesis* $H_0$: only noise is present. $H_1$: an echo is present.
+- *Likelihood* $p(\mathbf{x}\mid H)$: the probability density of the received vector $\mathbf{x}$ if hypothesis $H$ is true.
+- *Likelihood ratio* $\Lambda(\mathbf{x}) = p(\mathbf{x}\mid H_1)/p(\mathbf{x}\mid H_0)$: how much more likely the data is under $H_1$.
+- *Sufficient statistic*: a function of the data that contains everything needed for the decision.
+
+**Formula and derivation.** Take the $N=400$ received samples of one candidate echo position as a vector $\mathbf{x}$, and the transmitted pulse as the vector $\mathbf{s}$ (with $\lvert s[k]\rvert=1$). The two hypotheses are
+
+$$
+H_0:\ \mathbf{x}=\mathbf{w}, \qquad H_1:\ \mathbf{x}=a\,\mathbf{s}+\mathbf{w}, \qquad \mathbf{w}\sim\mathcal{CN}(\mathbf{0},\sigma^2\mathbf{I})
+$$
+
+with a known complex amplitude $a$. The density of complex Gaussian noise with variance $\sigma^2$ per sample is $\frac{1}{(\pi\sigma^2)^N}\exp\!\left(-\frac{\lVert\mathbf{u}\rVert^2}{\sigma^2}\right)$ for a vector $\mathbf{u}$. Under $H_1$ the noise is $\mathbf{u}=\mathbf{x}-a\mathbf{s}$, under $H_0$ it is $\mathbf{u}=\mathbf{x}$. So
+
+$$
+\Lambda(\mathbf{x}) = \exp\!\left(-\frac{\lVert\mathbf{x}-a\mathbf{s}\rVert^2}{\sigma^2}+\frac{\lVert\mathbf{x}\rVert^2}{\sigma^2}\right)
+$$
+
+Expand the norm: $\lVert\mathbf{x}-a\mathbf{s}\rVert^2 = \lVert\mathbf{x}\rVert^2 - 2\operatorname{Re}\{a^{*}\mathbf{s}^{H}\mathbf{x}\} + \lvert a\rvert^2\lVert\mathbf{s}\rVert^2$. The $\lVert\mathbf{x}\rVert^2$ terms cancel, leaving
+
+$$
+\ln\Lambda(\mathbf{x}) = \frac{2\operatorname{Re}\{a^{*}\,\mathbf{s}^{H}\mathbf{x}\}-\lvert a\rvert^2 N}{\sigma^2}
+$$
+
+The only data-dependent part is $\mathbf{s}^{H}\mathbf{x}=\sum_{k=0}^{N-1} x[k]\,s^{*}[k]$. The optimal test compares this correlation with a threshold, which is the Neyman-Pearson test of Milestone 5 for a known signal. When the phase of $a$ is unknown, as in a real radar, the natural statistic is the magnitude $\lvert\mathbf{s}^{H}\mathbf{x}\rvert^2$.
+
+**Plain-English meaning and tiny example.** The best detector multiplies the received samples by the conjugate of the known pulse and adds them up. Where the data really contains $a\mathbf{s}$, every term $a\,s[k]s^{*}[k]=a$ adds in phase, so the sum is $aN$. Where there is only noise, the terms have random phases and the sum is much smaller. Tiny example with $N=4$, $s=[1,\,j,\,-1,\,-j]$, $a=1$ and no noise: $\mathbf{s}^{H}\mathbf{x}=1\cdot1+(-j)(j)+(-1)(-1)+(j)(-j)=1+1+1+1=4=N$.
+
+**Sanity checks.**
+- *Limiting case:* if $\mathbf{x}$ is orthogonal to $\mathbf{s}$ (for example a different code), $\mathbf{s}^{H}\mathbf{x}=0$ and the evidence for $H_1$ is zero. Agreed.
+- *Second method:* the least-squares estimate of $a$ from $\mathbf{x}=a\mathbf{s}+\mathbf{w}$ is $\hat a=\mathbf{s}^{H}\mathbf{x}/\mathbf{s}^{H}\mathbf{s}=\mathbf{s}^{H}\mathbf{x}/N$, again the correlation divided by $N$. The test `test_peak_is_at_echo_start_and_equals_N_times_amplitude` shows the correlation equals $aN$ for $a=3$ (value 1200). Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,\ln\Lambda(\mathbf{x})=\frac{2\operatorname{Re}\{a^{*}\mathbf{s}^{H}\mathbf{x}\}-\lvert a\rvert^{2}N}{\sigma^{2}},\qquad \mathbf{s}^{H}\mathbf{x}=\sum_{k}x[k]\,s^{*}[k]\,}
+$$
+
+---
+
+## M3.2 The matched filter maximizes SNR
+
+**Problem it solves.** M3.1 assumed Gaussian noise and a known signal. We now ask a more general question: of all linear filters, which gives the best output SNR? The answer is the same filter, so the receiver does not depend on the Gaussian assumption to be a good choice.
+
+**Terms.**
+- *Linear filter:* output $z=\mathbf{h}^{H}\mathbf{x}$ for a weight vector $\mathbf{h}$.
+- *Output SNR:* signal power at the output divided by noise power at the output.
+- *Cauchy-Schwarz inequality:* for any two vectors, $\lvert\mathbf{h}^{H}\mathbf{s}\rvert^2\le\lVert\mathbf{h}\rVert^2\lVert\mathbf{s}\rVert^2$, with equality only if $\mathbf{h}$ is a scalar multiple of $\mathbf{s}$.
+
+**Derivation.** Apply $\mathbf{h}$ to $\mathbf{x}=a\mathbf{s}+\mathbf{w}$:
+
+$$
+z = a\,\mathbf{h}^{H}\mathbf{s}+\mathbf{h}^{H}\mathbf{w}
+$$
+
+The signal part has power $\lvert a\rvert^2\lvert\mathbf{h}^{H}\mathbf{s}\rvert^2$. The noise part has power
+
+$$
+E\lvert\mathbf{h}^{H}\mathbf{w}\rvert^2=\mathbf{h}^{H}E[\mathbf{w}\mathbf{w}^{H}]\mathbf{h}=\sigma^2\,\mathbf{h}^{H}\mathbf{h}=\sigma^2\lVert\mathbf{h}\rVert^2
+$$
+
+So
+
+$$
+\text{SNR}_{out}=\frac{\lvert a\rvert^2\,\lvert\mathbf{h}^{H}\mathbf{s}\rvert^2}{\sigma^2\lVert\mathbf{h}\rVert^2}
+\;\le\;\frac{\lvert a\rvert^2\,\lVert\mathbf{h}\rVert^2\lVert\mathbf{s}\rVert^2}{\sigma^2\lVert\mathbf{h}\rVert^2}
+=\frac{\lvert a\rvert^2\lVert\mathbf{s}\rVert^2}{\sigma^2}
+$$
+
+where the inequality is Cauchy-Schwarz. Equality holds for $\mathbf{h}=\mathbf{s}$ (up to a scale). With $\lVert\mathbf{s}\rVert^2=N$ and the input SNR defined as $\text{SNR}_{in}=\lvert a\rvert^2/\sigma^2$:
+
+$$
+\text{SNR}_{out}=N\cdot\text{SNR}_{in}
+$$
+
+**Plain-English meaning and numerical example.** The matched filter collects all of the echo energy ($N$ samples, each with power $\lvert a\rvert^2$) into one number, while noise, which is random from sample to sample, grows only as $N$ and not as $N^2$. For us $N=400$, so
+
+$$
+G_{MF}=10\log_{10}400=26.02\ \text{dB}
+$$
+
+For the 8 km target, whose per-sample SNR is $-6.6$ dB, the output SNR is $-6.6+26.02=19.4$ dB.
+
+**Sanity checks.**
+- *Random filters:* 50 random complex filters of length 400 all give a gain at or below $N$, and $\mathbf{h}=\mathbf{s}$ gives exactly $N$ (`test_matched_filter_is_optimal_among_random_filters`). Agreed.
+- *Simulation:* with an echo at $-5$ dB input SNR, the measured output SNR is $-5+26.02$ dB within 0.1 dB (`test_measured_snr_gain_on_simulated_data`). Agreed.
+- *Consistency with M2.6:* the gain $N$ equals the "preview" gain derived there by coherent summation. Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,\mathbf{h}_{opt}=\mathbf{s},\qquad \text{SNR}_{out}=N\,\text{SNR}_{in},\qquad G_{MF}=10\log_{10}N=26.02\ \text{dB}\,}
+$$
+
+---
+
+## M3.3 Implementation: sliding correlation and range
+
+**Problem it solves.** The echo can start at any sample, so the correlation of M3.1 has to be computed for every possible start position $q$.
+
+**Terms.**
+- *FIR filter:* a filter whose output is a weighted sum of a finite number of input samples.
+- *Taps:* the weights of the FIR filter.
+- *Fast convolution:* computing a convolution through FFTs, which is much cheaper than summing directly for long signals.
+
+**Formulas.** The sliding correlation is
+
+$$
+y[q]=\sum_{k=0}^{N-1}x[q+k]\,s^{*}[k]
+$$
+
+This is a convolution of $x$ with the FIR taps $h[j]=s^{*}[N-1-j]$ (the pulse **time-reversed and conjugated**), read out with a shift of $N-1$ samples. In code: `fftconvolve(x, taps)[N-1 : N-1+len(x)]`. With this alignment, $y[q]$ is the filter output for *an echo that starts at sample* $q$.
+
+An echo with delay $\tau$ starts at sample $q=\tau f_s$, so a peak at sample $q$ means
+
+$$
+\tau=\frac{q}{f_s},\qquad R=\frac{c\,\tau}{2}=\frac{c\,q}{2f_s}=3.75\,q\ \text{m}
+$$
+
+The filter is applied to the whole data matrix flattened into one stream, not to each row separately. That way an echo which starts near the end of one PRI and continues into the next is compressed correctly.
+
+**Plain-English meaning and tiny numerical example.** A static target at 3000 m has $\tau=20\ \mu s$, i.e. $q=800$. The compressed output has its peak at index 800 with value $N a$, and `range_axis(n, fs)[800]` returns 3000 m. The range grid spacing is $c/(2f_s)=3.75$ m, so without refinement the range error could be up to $\pm1.875$ m (see M3.6).
+
+**Sanity checks.**
+- Peak index 800 and amplitude $3.0\times400=1200$ for a target of amplitude 3 (`test_peak_is_at_echo_start_and_equals_N_times_amplitude`). Agreed.
+- The phase of the peak equals the reflection phase 0.9 rad (`test_peak_phase_equals_reflection_phase`). Agreed.
+- A target at 29,940 m has start sample 7984, so its echo crosses the row boundary at 8000. The compressed peak is still the full $N=400$ at row 0, index 7984 (`test_echo_straddling_two_rows_is_not_truncated`). Agreed.
+- The taps equal the time-reversed conjugate of the pulse (`test_taps_are_time_reversed_conjugate_pulse`). Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,y[q]=\sum_{k=0}^{N-1}x[q+k]\,s^{*}[k],\qquad h[j]=s^{*}[N-1-j],\qquad R=\frac{c\,q}{2f_s}\,}
+$$
+
+---
+
+## M3.4 Pulse compression
+
+**Problem it solves.** In Milestone 1 we chose the chirp to get fine range resolution from a long pulse. Here we confirm that the matched filter delivers it on the simulated data.
+
+**Terms.**
+- *Pulse compression:* the narrowing of a long, modulated echo into a short, high peak by the matched filter.
+- *Compressed pulse:* the filter output for one echo.
+- *Mainlobe:* the central peak. *Sidelobes:* the lower peaks around it.
+
+**Derivation.** For a single echo of amplitude $a$ starting at sample $q_0$, the filter output at $q=q_0+\ell$ is
+
+$$
+y[q_0+\ell]=a\sum_{k}s[k+\ell]\,s^{*}[k]\;=\;a\,R_s[\ell]
+$$
+
+which is $a$ times the autocorrelation of the pulse at lag $\ell$ (the noise-free case). The autocorrelation was derived in M1.8:
+
+$$
+\lvert R(\tau)\rvert=(T-\lvert\tau\rvert)\,\Big\lvert\operatorname{sinc}\!\big(k\tau(T-\lvert\tau\rvert)\big)\Big\rvert\approx T\,\lvert\operatorname{sinc}(B\tau)\rvert
+$$
+
+In samples, the peak is $\lvert R_s[0]\rvert=N$. Therefore:
+- *Peak amplitude:* $aN$, so peak power $a^2N^2$.
+- *Width:* about $1/B=50$ ns, which is 2 samples, instead of $T=10\ \mu s$ (400 samples).
+- *Compression ratio:* $T/(1/B)=BT=200$ (the 400 samples at 2 samples per $1/B$ become $\approx 2$).
+
+**Plain-English meaning.** The echo energy was spread over 400 samples at power $a^2$ each. After the filter, nearly all of it is in about 2 samples. The filter does not create energy: it re-arranges it in time so that it stands out above the noise.
+
+**Numerical example (target at 3000 m, $a=1$).** The compressed samples next to the peak, normalized by $N$, are $[\,0.2121,\ 0.0050,\ 0.6366,\ 1.0000,\ 0.6366,\ 0.0050,\ 0.2121\,]$ at lags $-3$ to $+3$ samples. They equal $\lvert\operatorname{sinc}(B\tau)\rvert$ at $B\tau=1.5,\ 1,\ 0.5,\ 0,\dots$, i.e. $0.2122,\ 0,\ 0.6366,\ 1$.
+
+**Sanity checks.**
+- *Analytic shape:* over $\pm40$ samples, $\lvert y\rvert/N$ agrees with the formula to within 0.003 (`test_compressed_shape_matches_analytic_autocorrelation`), and the plot below shows the two curves on top of each other. Agreed.
+- *First null and sidelobe:* the sample at lag 2 is below 0.02 and the first sidelobe at lag 3 is $-13.5$ dB (`test_first_null_at_one_over_B_and_peak_sidelobe_minus_13_dB`). Agreed.
+- *Compression ratio:* 400 samples divided by 2 samples per $1/B$ gives 200 $=BT$ (`test_compression_ratio_is_time_bandwidth_product`). Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,y[q_0+\ell]=a\,R_s[\ell],\quad \text{peak}=aN,\quad \text{width}\approx\frac{1}{B}=50\ \text{ns},\quad \text{compression ratio}=BT=200\,}
+$$
+
+---
+
+## M3.5 Noise at the matched-filter output
+
+**Problem it solves.** To set a detection threshold we need the statistics of the output when there is no target.
+
+**Terms.**
+- *Output noise* $v[q]=\sum_k w[q+k]\,s^{*}[k]$: the filter applied to noise only.
+- *Per-cell false alarm probability:* the chance that one range cell exceeds the threshold when only noise is present.
+
+**Derivation.**
+
+*Distribution.* $v[q]$ is a linear combination of complex Gaussian variables, so it is complex Gaussian with zero mean. It is circularly symmetric because $\mathbf{w}$ is.
+
+*Power.* With $E[w[i]w^{*}[j]]=\sigma^2\delta_{ij}$:
+
+$$
+E\lvert v[q]\rvert^2=\sum_{k}\sum_{k'}E\big[w[q+k]\,w^{*}[q+k']\big]\,s^{*}[k]\,s[k']=\sigma^2\sum_k\lvert s[k]\rvert^2=N\sigma^2
+$$
+
+*Correlation between cells.* For a lag $\ell$:
+
+$$
+E\big[v[q+\ell]\,v^{*}[q]\big]=\sigma^2\sum_{k}s^{*}[k]\,s[k+\ell]\;\Rightarrow\;
+\frac{E[v[q+\ell]v^{*}[q]]}{E\lvert v[q]\rvert^2}=\frac{R_s[\ell]}{N}\approx\operatorname{sinc}(B\ell/f_s)
+$$
+
+so neighbouring cells are correlated exactly like the pulse's own autocorrelation.
+
+*Power law and threshold.* Because $v$ is circular complex Gaussian with variance $N\sigma^2$, the result of M2.6 applies: $\lvert v\rvert^2/(N\sigma^2)$ is exponential with mean 1, and
+
+$$
+P\big(\lvert v\rvert^2>\gamma\big)=\exp\!\left(-\frac{\gamma}{N\sigma^2}\right)
+\;\Rightarrow\;
+\gamma=N\sigma^2\ln\frac{1}{P_{fa}}
+$$
+
+**Plain-English meaning and numerical example.**
+- For $P_{fa}=10^{-6}$ per cell: $\gamma=N\sigma^2\ln(10^{6})=13.82\,N\sigma^2$, which is 11.4 dB above the output noise power.
+- Adjacent cells have correlation $\operatorname{sinc}(0.5)=2/\pi=0.637$, cells two apart have correlation 0, and three apart $-0.212$. Noise "peaks" therefore span about two cells, and cells are not independent, which matters for CFAR in M5.
+- Compare the threshold with the demo: the threshold is 11.4 dB, while the weakest target (8 km) has about 17 to 19 dB after compression. It is clearly detected. A target whose output SNR were below about 11 dB (an input SNR below about $-15$ dB) would not be reliably detected by this simple threshold.
+
+**Sanity checks** (512,000 simulated noise samples, $\sigma^2=2$):
+- Measured output power is $0.998\,N\sigma^2$, within 1 % (`test_output_noise_power_is_N_sigma2`). Agreed.
+- $P(\lvert v\rvert^2/N\sigma^2>\ln(1/p))$ equals $p$ within 10 % for $p=0.1$ and $0.01$ (`test_output_noise_power_is_exponential`). Agreed.
+- Measured correlation at lags 1, 2, 3 is $0.6365,\ 0.0050,\ -0.2115$ against theory $0.6366,\ 0,\ -0.2122$ (`test_output_noise_correlation_follows_sinc`). Agreed.
+- Noise-only data (seed 1) gives no peaks above the $10^{-6}$ threshold (`test_noise_only_gives_no_detections`). Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,v\sim\mathcal{CN}(0,N\sigma^2),\qquad \frac{E[v[q+\ell]v^{*}[q]]}{N\sigma^2}=\frac{R_s[\ell]}{N},\qquad \gamma=N\sigma^2\ln\frac{1}{P_{fa}}\,}
+$$
+
+---
+
+## M3.6 Range resolution and the delay estimate
+
+**Problem it solves.** We promised $\Delta R=c/(2B)=7.5$ m. We need to see what that means precisely, and how accurately the peak position (the delay) can be read.
+
+**Terms.**
+- *−3 dB width:* the width of the mainlobe at half power.
+- *Rayleigh resolution:* the distance from the mainlobe peak to its first null, $1/B$ in delay.
+- *Range grid:* the 3.75 m spacing of the output samples.
+- *Band-limited interpolation:* reconstructing values between samples of a signal that has no frequency content above half the sampling rate.
+
+**Resolution of a single compressed target.** From $\lvert\operatorname{sinc}(B\tau)\rvert^2=\tfrac12$ one gets $B\tau\approx0.443$, so the full $-3$ dB width is $2\times0.443/B=0.886/B$:
+
+$$
+\text{width}_{-3\,dB}=\frac{0.886}{B}\ \Rightarrow\ \frac{0.886\,c}{2B}=6.65\ \text{m},\qquad
+\text{first null at }\pm\frac{c}{2B}=\pm7.5\ \text{m}
+$$
+
+Measured from the interpolated simulated output: $-3$ dB width $=6.56$ m (theory 6.65 m, within 1.3 %) and first null at 7.50 m.
+
+**Two targets.** The compressed output of two equal targets is the sum of two shifted sinc-like peaks, with a relative phase $\Delta\phi$ between them. Whether the sum shows two peaks therefore depends on $\Delta\phi$ as well as on the separation. Results (peaks above $-6$ dB, and the dip between them relative to the lower peak):
+
+| Separation | $\Delta\phi=0$ | $\Delta\phi=\pi/2$ | $\Delta\phi=\pi$ |
+| ---------- | -------------- | ------------------ | ---------------- |
+| 3.75 m ($0.5\,\Delta R$) | 1 peak | 1 peak | 2 peaks (dip $-45$ dB) |
+| 7.5 m ($1\,\Delta R$) | 1 peak | 2 peaks (dip $-0.9$ dB) | 2 peaks (dip $-47$ dB) |
+| 11.25 m ($1.5\,\Delta R$) | 2 peaks (dip $-2.3$ dB) | 2 peaks (dip $-7.6$ dB) | 2 peaks (dip $-51$ dB) |
+| 15 m ($2\,\Delta R$) | 2 peaks (dip $-40$ dB) | 2 peaks (dip $-43$ dB) | 2 peaks (dip $-83$ dB) |
+
+So $\Delta R=7.5$ m is the *nominal* resolution: two targets in quadrature are only just separated at that distance, in-phase targets merge, and **separation of at least $2\Delta R=15$ m is resolved for every relative phase** (tested for five phases with a dip below $-20$ dB). Closely spaced targets are studied further in M7.
+
+**Locating the peak.** The grid spacing is 3.75 m, so the largest error of reading the peak sample is $\pm1.875$ m. Two refinements are implemented:
+- *Parabolic:* a parabola through $\lvert y\rvert$ at the three samples around the peak. Simple, but biased because the peak is not a parabola.
+- *FFT interpolation:* the compressed output has spectrum $\lvert S(f)\rvert^2$, which is zero outside $\pm B/2$, and it is sampled at $f_s=2B$. A band-limited signal sampled above the Nyquist rate can be reconstructed exactly, and zero-padding the FFT does exactly that. We upsample 32 times and then fit a parabola to the finely sampled magnitude.
+
+For static targets at 3000, 3000.7, 3001.3 and 3002.9 m, the range errors are 0.000, 0.009, 0.011 and 0.007 m with FFT interpolation, versus up to 0.09 m with the parabola (`test_fft_refinement_recovers_fractional_range`). Both are far below the 3.75 m grid. These are noiseless errors; with noise the accuracy is limited by the CRLB, studied in M6.
+
+**Sanity checks.**
+- *Limiting case:* when the echo falls exactly on a sample, both methods return the integer index with zero error. Agreed.
+- *Resolution tests:* 15 m separation is resolved for all phases; 3.75 m in phase merges; 7.5 m in quadrature gives a shallow dip between $-3$ and $0$ dB (`test_targets_2_resolution_cells_apart_are_resolved_for_any_phase`, `test_targets_closer_than_a_cell_merge_when_in_phase`, `test_targets_one_cell_apart_in_quadrature_are_just_resolved`). Agreed.
+- *Width:* $-3$ dB width within 3 % of $0.886/B$ (`test_mainlobe_width_is_close_to_0p886_over_B`). Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,\text{width}_{-3\,dB}=\frac{0.886}{B}\ (6.65\ \text{m}),\qquad \text{first null}=\frac{1}{B}\ (7.5\ \text{m}),\qquad \text{resolved for any phase if } \Delta R_{sep}\ge2\,\frac{c}{2B}\,}
+$$
+
+---
+
+## M3.7 Doppler tolerance and range-Doppler coupling
+
+**Problem it solves.** The matched filter uses the *zero-Doppler* pulse, but real echoes of moving targets carry the Doppler factor $e^{j2\pi f_Dt}$ (M2.3). We need to know how much that mismatch costs.
+
+**Terms.**
+- *Ambiguity function* $\chi(\tau,f_D)$: the matched-filter response to an echo with delay offset $\tau$ and Doppler $f_D$.
+- *Doppler tolerant:* a waveform whose matched-filter peak survives large Doppler shifts. LFM is such a waveform.
+
+**Derivation.** Repeat the autocorrelation derivation of M1.8, but with the extra factor $e^{j2\pi f_Dt}$ in the echo:
+
+$$
+\chi(\tau,f_D)=\int s(t)\,s^{*}(t-\tau)\,e^{j2\pi f_Dt}\,dt
+=e^{-j\pi k\tau^2}\int e^{\,j2\pi\,(k\tau+f_D)\,t}\,dt
+$$
+
+The only change from M1.8 is that $k\tau$ is replaced by $k\tau+f_D$ (the product $s\,s^{*}$ still collapses to a plain exponential). Integrating over the overlap of length $T-\lvert\tau\rvert$:
+
+$$
+\lvert\chi(\tau,f_D)\rvert=(T-\lvert\tau\rvert)\,\Big\lvert\operatorname{sinc}\!\big((k\tau+f_D)(T-\lvert\tau\rvert)\big)\Big\rvert
+$$
+
+*Peak.* The sinc argument is zero for $k\tau+f_D=0$, i.e.
+
+$$
+\tau_{peak}=-\frac{f_D}{k},\qquad \lvert\chi\rvert_{peak}=T-\frac{\lvert f_D\rvert}{k}\approx T
+$$
+
+So the peak keeps (almost) its full height and only moves in time. This is the *range-Doppler coupling* of M2.4.
+
+*At the nominal delay $\tau=0$,* the response is $T\operatorname{sinc}(f_DT)$.
+
+**Plain-English meaning and numerical example.** For the fastest target ($v=25$ m/s, $f_D=1667$ Hz):
+- Amplitude at $\tau=0$: $\operatorname{sinc}(f_DT)=\operatorname{sinc}(0.0167)=0.99954$, a loss of 0.004 dB.
+- Peak shift: $\tau_{peak}=-1667/(2\times10^{12})=-0.83$ ns, i.e. $-0.033$ samples or $-0.125$ m. Since $v>0$ means approaching, the echo appears very slightly *closer* than it is. For $v=-8$ m/s the shift is $+0.04$ m.
+- The shift is 1.7 % of the 7.5 m resolution cell. It becomes a range bias that M6 can correct, because $f_D$ is measured by the Doppler processing of M4.
+
+**Sanity checks.**
+- Simulated peak amplitude for $v=25$ m/s is $0.99954\,N$, matching $\operatorname{sinc}(f_DT)$ to $10^{-4}$ (`test_doppler_costs_almost_nothing_for_lfm`). Agreed.
+- The FFT-refined peak is at sample $799.967$, a shift of $-0.033$ samples, against the predicted $-f_Df_s/k=-0.0333$ (`test_range_doppler_coupling_shifts_the_peak_by_minus_fd_over_k`). Agreed. This is also a numerical confirmation of the coupling predicted in M2.4.
+- *Limiting case:* $f_D=0$ gives back $T\operatorname{sinc}(k\tau T)$, the result of M1.8. Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,\lvert\chi(\tau,f_D)\rvert=(T-\lvert\tau\rvert)\Big\lvert\operatorname{sinc}\!\big((k\tau+f_D)(T-\lvert\tau\rvert)\big)\Big\rvert,\qquad \tau_{peak}=-\frac{f_D}{k}\,}
+$$
+
+---
+
+## M3.8 Sidelobes and windowing
+
+**Problem it solves.** The unweighted matched filter has sidelobes of $-13.3$ dB. A strong target's sidelobes can exceed the threshold and appear as false targets, or hide a weak target next to it.
+
+**Terms.**
+- *Peak sidelobe level (PSL):* the highest sidelobe relative to the peak, in dB.
+- *Window* $w[k]$: a smooth weighting that tapers the filter ends.
+- *Mismatched (weighted) filter:* a filter $c[k]=s^{*}[k]\,w[k]$ that is no longer exactly matched.
+- *Mismatch loss:* the SNR lost by using a weighted instead of the matched filter.
+
+**The problem in our data.** With the plain matched filter, the 2 km target reaches 43.5 dB above the noise. Its sidelobes start at $-13$ dB and fall slowly, and they stay above the 11.4 dB threshold (that is, within $43.5-11.4\approx32$ dB of the peak) out to roughly 110 m on either side of the target. Result for the three-target scenario: **26 peaks** cross the threshold, i.e. the 3 real ones plus 23 sidelobe peaks (22 around the 2 km target and 1 beside the 5 km target). This is the situation the middle panel of the pulse-compression figure shows.
+
+**Derivation of the weighted filter.** Use taps $c[k]=s^{*}[k]\,w[k]$, so $y[q]=\sum_kx[q+k]\,s^{*}[k]\,w[k]$. For LFM there is a convenient fact: the instantaneous frequency is $f=k\,t$ (M1.4), so position inside the pulse maps one-to-one to frequency. Weighting the pulse in time therefore weights the filter's *spectrum*, which is the standard way to lower sidelobes of a band-limited response. The cost follows directly from the SNR derivation of M3.2, now with $\mathbf{h}=\mathbf{w}\odot\mathbf{s}$:
+
+$$
+\text{SNR}_{out}=\frac{\lvert a\rvert^2\,\big\lvert\sum_kw[k]\big\rvert^2}{\sigma^2\sum_kw^2[k]},\qquad
+L=\frac{\big\lvert\sum_kw[k]\big\rvert^2}{N\sum_kw^2[k]}\ \ (\le1\ \text{by Cauchy-Schwarz})
+$$
+
+The peak amplitude becomes $a\sum_kw[k]$ and the output noise power $\sigma^2\sum_kw^2[k]$.
+
+**Plain-English meaning and numerical example.** For a Hamming window on 400 samples (mean $\approx0.54$, mean square $\approx0.397$): $L=0.54^2/0.397=0.735$, i.e. $-1.35$ dB. Measured on the simulated 400-sample pulse:
+
+| Filter | $-3$ dB width | First null | PSL | SNR loss |
+| ------ | ------------- | ---------- | --- | -------- |
+| Rectangular (matched) | 6.56 m | 7.5 m | $-13.3$ dB | 0 dB |
+| Hamming | 9.38 m | 15.0 m | $-42.3$ dB | $-1.35$ dB |
+| Hann | 10.78 m | 15.0 m | $-31.5$ dB | $-1.77$ dB |
+
+Hamming lowers the sidelobes by 29 dB, costs 1.35 dB of SNR and widens the mainlobe by a factor 1.43 (the first null moves from 7.5 m to 15 m, which is the $2\Delta R$ of M3.6). With Hamming, the scenario produces exactly 3 peaks, at $1999.91$, $4999.96$ and $7999.55$ m: errors of $-0.09$, $-0.04$ and $-0.45$ m, with peak SNRs of $42.0$, $26.6$ and $17.4$ dB against the expected $42.1$, $26.2$ and $18.1$ dB (the difference is noise on the peak).
+
+**Sanity checks.**
+- Rectangular PSL is $-13.3$ dB and Hamming PSL is below $-40$ dB, with a mainlobe more than 1.3 times wider (`test_hamming_lowers_sidelobes_and_widens_mainlobe`). Agreed.
+- The loss formula gives $-1.35$ dB, and the simulation (peak power over measured output noise power) gives the same within 0.05 dB (`test_window_snr_loss_matches_formula_and_simulation`). Agreed.
+- Without a window, the scenario has more than 3 peaks; with Hamming it has exactly 3 and each is within 1.5 m of the truth (`test_strong_target_sidelobes_cause_extra_peaks_without_a_window`, `test_three_targets_found_with_hamming_window`). Agreed.
+
+**Key result.**
+
+$$
+\boxed{\,c[k]=s^{*}[k]\,w[k],\qquad L=\frac{\big\lvert\sum_kw[k]\big\rvert^2}{N\sum_kw^2[k]},\qquad \text{Hamming: PSL}=-42\ \text{dB at a loss of }1.35\ \text{dB}\,}
+$$
+
+---
+
+## M3.9 Putting it together
+
+Output of `scripts/run_receiver_demo.py` for the three-target scenario of M2 (seed 0):
+
+```
+matched filter gain N = 400 (26.02 dB)
+
+single compressed target: -3 dB width | first null | peak sidelobe | SNR loss
+  None       6.56 m |   7.50 m |  -13.3 dB |  0.00 dB
+  hamming    9.38 m |  15.00 m |  -42.3 dB | -1.35 dB
+  hann      10.78 m |  15.00 m |  -31.5 dB | -1.77 dB
+
+window = None: 26 peaks above the threshold (3 targets present)
+
+window = hamming: 3 peaks above the threshold (3 targets present)
+   true R m   est R m  error m  peak SNR dB  expected dB
+     2000.0  1999.906   -0.094         42.0         42.1
+     5000.0  4999.962   -0.038         26.6         26.2
+     8000.0  7999.553   -0.447         17.4         18.1
+```
+
+**Reading the figures.**
+- Before compression the 8 km echo cannot be seen. After compression it stands about 17 dB above the noise.
+- The $-13$ dB sidelobes of the strong 2 km target form the "forest" of peaks in the rectangular plot; Hamming removes them.
+- The errors of 0.04 to 0.45 m are far smaller than the 3.75 m grid and the 7.5 m resolution. The remaining differences come from noise: the weakest target has the largest error, as expected.
+
+## M3.10 Implementation
+
+| Function / class | File | Purpose |
+| ---------------- | ---- | ------- |
+| `matched_filter_taps(pulse, window)` | `receiver/matched_filter.py` | Time-reversed conjugate (optionally windowed) taps |
+| `matched_filter(x, pulse, window)` | `receiver/matched_filter.py` | Sliding correlation of a 1-D stream by fast convolution |
+| `pulse_compress(data, pulse, window)` | `receiver/matched_filter.py` | Compresses a whole data matrix as one stream |
+| `peak_response`, `output_noise_gain`, `output_snr_gain`, `mismatch_loss_db` | `receiver/matched_filter.py` | Peak, noise gain, SNR gain and window loss for a filter |
+| `range_axis(n, fs)` | `receiver/range_processing.py` | $R=cn/(2f_s)$ |
+| `interpolate_fft`, `refine_peak_fft`, `refine_peak_parabolic` | `receiver/range_processing.py` | Sub-sample peak location |
+| `power_threshold(noise_out, pfa)` | `receiver/range_processing.py` | $\gamma=N\sigma^2\ln(1/P_{fa})$ |
+| `estimate_ranges(row, fs, noise_out, pfa)` | `receiver/range_processing.py` | Peaks above threshold, converted to `RangeEstimate` (index, delay, range, peak SNR) |
+
+The threshold detector in `estimate_ranges` is deliberately the simplest possible one (fixed threshold, known noise power). Proper detection theory, ROC curves and CFAR are Milestone 5, and maximum-likelihood range estimation with its CRLB is Milestone 6.
+
+```bash
+python scripts/run_receiver_demo.py      # prints the table above, saves results/figures/m3_*.png
+pytest                                   # 98 tests
+```
+
+## M3.11 Validation summary
+
+| Test group | What it proves | Result |
+| ---------- | -------------- | ------ |
+| Filter definition and alignment | Taps are time-reversed conjugate; peak at index 800 with value $aN$; peak phase equals reflection phase; no truncation across rows | Pass |
+| Pulse compression shape | $\lvert y\rvert/N$ equals the analytic autocorrelation (3e-3); first null at $1/B$; first sidelobe $-13.5$ dB; compression ratio $BT$ | Pass |
+| SNR gain | $G=N$ (26.02 dB); measured gain within 0.1 dB; no random filter beats the matched filter | Pass |
+| Output noise | Power $N\sigma^2$ (1 %); exponential law (10 %); correlation equals sinc (0.01) | Pass |
+| Threshold | $\gamma=N\sigma^2\ln(1/P_{fa})$; noise-only gives no peaks | Pass |
+| Doppler tolerance | Amplitude equals $\operatorname{sinc}(f_DT)$ (1e-4); peak shift equals $-f_D/k$ (0.01 sample) | Pass |
+| Peak refinement | FFT interpolation within 0.05 m, parabola within 0.15 m for fractional ranges | Pass |
+| Resolution | $2\Delta R$ resolved for five phases; merge below one cell in phase; marginal at one cell in quadrature | Pass |
+| Windowing | Hamming PSL $<-40$ dB, mainlobe $>1.3\times$ wider; loss $-1.35$ dB by formula and by simulation | Pass |
+| End to end | Hamming finds exactly 3 targets within 1.5 m; rectangular produces extra sidelobe peaks | Pass |
+
+All 98 tests pass (66 from Milestones 1 and 2, and 32 new).
+
+## M3.12 Results
+
+| | |
+| --- | --- |
+| <img src="results/figures/m3_pulse_compression.png" alt="Raw echo, rectangular and Hamming compression" width="100%"> | <img src="results/figures/m3_mainlobe.png" alt="Compressed mainlobe against theory" width="100%"> |
+| **Pulse compression.** Top: raw data. Middle: matched filter, with 26 threshold crossings from sidelobes. Bottom: Hamming, exactly three peaks. | **Mainlobe.** Simulated output on top of the analytic formula; green lines mark the $\pm7.5$ m first nulls. |
+| <img src="results/figures/m3_resolution.png" alt="Two-target resolution" width="100%"> | <img src="results/figures/m3_windows.png" alt="Window comparison" width="100%"> |
+| **Resolution.** Two equal targets for different separations and relative phases. | **Windows.** Rectangular, Hamming and Hann: sidelobe level against mainlobe width and SNR loss. |
+| <img src="results/figures/m3_noise_after_mf.png" alt="Noise statistics after the matched filter" width="100%"> | |
+| **Noise after the filter.** Exponential power law, and correlation between neighbouring cells following the sinc. | |
+
+## M3.13 Summary table of key results
+
+| Quantity | Formula | Value |
+| -------- | ------- | ----- |
+| Matched filter | $y[q]=\sum_kx[q+k]s^{*}[k]$ | peak at echo start sample |
+| SNR gain | $N$ | 400 = 26.02 dB |
+| Compressed peak | $aN$ | 400 for $a=1$ |
+| Compressed width ($-3$ dB / first null) | $0.886/B$, $1/B$ | 6.65 m, 7.5 m |
+| Compression ratio | $BT$ | 200 |
+| Output noise power | $N\sigma^2$ | $400\sigma^2$ |
+| Adjacent-cell noise correlation | $\operatorname{sinc}(0.5)$ | 0.637 |
+| Threshold for $P_{fa}=10^{-6}$ | $N\sigma^2\ln(1/P_{fa})$ | 11.4 dB above output noise |
+| Range grid | $c/(2f_s)$ | 3.75 m |
+| Resolved for any phase | $2\,c/(2B)$ | 15 m |
+| Doppler loss at 1667 Hz | $\operatorname{sinc}(f_DT)$ | 0.004 dB |
+| Range-Doppler coupling | $-f_D/k$ | $-0.83$ ns = $-0.125$ m |
+| Rectangular PSL | | $-13.3$ dB |
+| Hamming (PSL, loss, null) | | $-42.3$ dB, $-1.35$ dB, 15 m |
+
+## M3.14 Formula sheet
+
+$$
+\ln\Lambda=\frac{2\operatorname{Re}\{a^{*}\mathbf{s}^{H}\mathbf{x}\}-\lvert a\rvert^2N}{\sigma^2},\qquad
+\mathbf{h}_{opt}=\mathbf{s},\qquad \text{SNR}_{out}=N\,\text{SNR}_{in}
+$$
+
+$$
+y[q]=\sum_{k=0}^{N-1}x[q+k]\,s^{*}[k]\,w[k],\qquad h[j]=s^{*}[N-1-j]\,w[N-1-j],\qquad R=\frac{c\,q}{2f_s}
+$$
+
+$$
+\lvert\chi(\tau,f_D)\rvert=(T-\lvert\tau\rvert)\,\Big\lvert\operatorname{sinc}\!\big((k\tau+f_D)(T-\lvert\tau\rvert)\big)\Big\rvert,\qquad \tau_{peak}=-\frac{f_D}{k}
+$$
+
+$$
+E\lvert v\rvert^2=\sigma^2\sum_kw^2\lvert s\rvert^2,\qquad
+\gamma=E\lvert v\rvert^2\ln\frac{1}{P_{fa}},\qquad
+L=\frac{\lvert\sum_kw\rvert^2}{N\sum_kw^2}
+$$
+
+## M3.15 Common mistakes and limitations
+
+**Common mistakes**
+- Forgetting the conjugate on the reference pulse. Without it the signal terms do not add in phase and the gain is lost.
+- Not time-reversing the taps when using `convolve` (correlation and convolution differ by a reversal).
+- Off-by-$(N-1)$ alignment: the convolution output peaks $N-1$ samples after the echo start, so it must be shifted by $N-1$ to give the start sample (and hence the delay).
+- Filtering each row separately, which truncates echoes that cross the row boundary.
+- Using the threshold of the raw data (noise power $\sigma^2$) on the filter output, whose noise power is $N\sigma^2$.
+- Treating $7.5$ m as a guaranteed resolution for all phases. It is nominal; $2\Delta R$ is the safe figure.
+- Reading a "peak above threshold" next to a very strong target as a real target. It may be a sidelobe.
+- Applying FFT interpolation to a row with a peak at its very edge (the row is treated as periodic).
+
+**Limitations of Milestone 3**
+- Only single-pulse compression. Combining the 64 pulses to measure velocity and gain another 18 dB is Milestone 4.
+- The filter is matched to the zero-Doppler pulse. The loss is negligible for our velocities (0.004 dB), but it would grow for much higher Doppler.
+- The threshold detector assumes the noise power is known, which is why it is a preview and not the final detector. CFAR (M5) removes this assumption.
+- Neighbouring cells are correlated, so the per-cell $P_{fa}$ is not exactly the false-alarm rate per scan; M5 treats this properly.
+- The Hamming window is one choice among many. Its 1.35 dB loss and wider mainlobe are a trade-off that depends on the application.
+- Peak refinement is noiseless-accurate; with noise, accuracy is bounded by the CRLB (M6).
+
+**Next: Milestone 4 (Doppler processing).** Using the pulse-compressed matrix, we will take an FFT across the 64 pulses in each range cell. This will produce the range-Doppler map, where each target appears as a peak at its range *and* velocity, with another 18 dB of gain.
