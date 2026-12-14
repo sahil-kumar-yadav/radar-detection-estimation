@@ -7,6 +7,15 @@ from .channel_plots import (
     plot_received_pulse,
     plot_slow_time_phase,
 )
+from .doppler_plots import (
+    plot_doppler_resolution,
+    plot_doppler_windows,
+    plot_gain_cascade,
+    plot_range_doppler_map,
+    plot_scalloping,
+    plot_velocity_ambiguity,
+    plot_window_comparison,
+)
 from .receiver_plots import (
     plot_mainlobe,
     plot_noise_after_mf,
@@ -24,6 +33,13 @@ from .signal_plots import (
 )
 
 __all__ = [
+    "plot_doppler_resolution",
+    "plot_doppler_windows",
+    "plot_gain_cascade",
+    "plot_range_doppler_map",
+    "plot_scalloping",
+    "plot_velocity_ambiguity",
+    "plot_window_comparison",
     "plot_autocorrelation",
     "plot_chirp_time_domain",
     "plot_data_matrix",

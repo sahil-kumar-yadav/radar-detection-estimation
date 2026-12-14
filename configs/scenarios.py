@@ -64,4 +64,4 @@ def snr_scenario(snr_db_per_target, geometry=DEMO_GEOMETRY, noise_power: float =
                phase_rad=0.3 * (i + 1))
         for i, ((r, v), s) in enumerate(zip(geometry, snrs))
     )
-    return Scenario(f"demo, SNR {list(np.round(snrs, 1))} dB", targets, noise_power)
+    return Scenario(f"demo, SNR {[float(x) for x in np.round(snrs, 1)]} dB", targets, noise_power)

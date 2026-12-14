@@ -21,7 +21,7 @@ def _weights(pulse: np.ndarray, window) -> np.ndarray:
     n = pulse.size
     if window is None:
         return np.ones(n)
-    if isinstance(window, str):
+    if isinstance(window, (str, tuple)):
         return sp_signal.windows.get_window(window, n, fftbins=False)
     w = np.asarray(window, dtype=float)
     if w.shape != (n,):

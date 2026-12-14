@@ -1,5 +1,23 @@
 """Radar receiver: matched filtering, pulse compression and range processing."""
 
+from .doppler_processing import (
+    RDPeak,
+    TargetEstimate,
+    doppler_axis_hz,
+    doppler_fft,
+    doppler_mismatch_loss_db,
+    doppler_noise_gain,
+    doppler_peak_gain,
+    doppler_snr_gain,
+    estimate_targets,
+    find_rd_peaks,
+    range_doppler_map,
+    rd_noise_power,
+    rd_peak_power,
+    refine_doppler,
+    slow_time_weights,
+    velocity_axis,
+)
 from .matched_filter import (
     matched_filter,
     matched_filter_taps,
@@ -20,6 +38,22 @@ from .range_processing import (
 )
 
 __all__ = [
+    "RDPeak",
+    "TargetEstimate",
+    "doppler_axis_hz",
+    "doppler_fft",
+    "doppler_mismatch_loss_db",
+    "doppler_noise_gain",
+    "doppler_peak_gain",
+    "doppler_snr_gain",
+    "estimate_targets",
+    "find_rd_peaks",
+    "range_doppler_map",
+    "rd_noise_power",
+    "rd_peak_power",
+    "refine_doppler",
+    "slow_time_weights",
+    "velocity_axis",
     "RangeEstimate",
     "estimate_ranges",
     "interpolate_fft",

@@ -13,7 +13,7 @@ This README is a living document. It is written **milestone by milestone**: ever
 | M1 | Radar fundamentals and waveform generation | Complete |
 | M2 | Target and channel simulation | Complete |
 | M3 | Receiver and matched filtering | Complete |
-| M4 | Doppler processing | Planned |
+| M4 | Doppler processing | Complete |
 | M5 | Statistical detection | Planned |
 | M6 | Parameter estimation | Planned |
 | M7 | Advanced scenarios and validation | Planned |
@@ -376,6 +376,7 @@ Each milestone below is appended when it is completed.
 - [Milestone 1: Radar fundamentals and waveform generation](#milestone-1--radar-fundamentals-and-waveform-generation)
 - [Milestone 2: Target and channel simulation](#milestone-2--target-and-channel-simulation)
 - [Milestone 3: Receiver and matched filtering](#milestone-3--receiver-and-matched-filtering)
+- [Milestone 4: Doppler processing and the range-Doppler map](#milestone-4--doppler-processing-and-the-range-doppler-map)
 
 ---
 
@@ -2008,3 +2009,360 @@ $$
 - Peak refinement is noiseless-accurate; with noise, accuracy is bounded by the CRLB (M6).
 
 **Next: Milestone 4 (Doppler processing).** Using the pulse-compressed matrix, we will take an FFT across the 64 pulses in each range cell. This will produce the range-Doppler map, where each target appears as a peak at its range *and* velocity, with another 18 dB of gain.
+
+---
+
+# Milestone 4 — Doppler processing and the range-Doppler map
+
+**Deliverable:** a working two-dimensional receiver. The pulse-compressed matrix of Milestone 3 is Fourier-transformed across the 64 pulses, giving a range-Doppler map in which every target is a peak at its range *and* radial velocity. Integration gain, Doppler resolution, velocity ambiguity, scalloping, windows and estimation accuracy are validated against analytical results.
+
+| Item | Value |
+| ---- | ----- |
+| Code | `src/radar/receiver/doppler_processing.py`, `src/radar/visualization/doppler_plots.py` |
+| Entry point | `scripts/run_doppler_demo.py` |
+| Tests | `tests/test_doppler_processing.py` (13 new tests; 111 in total, all passing) |
+| Figures | `results/figures/m4_*.png` |
+
+## M4.0 Learning roadmap
+
+1. **Slow-time signal.** What a single range cell looks like from pulse to pulse.
+2. **The DFT as a Doppler matched-filter bank.** Why an FFT is the right detector and what gain it gives.
+3. **Doppler resolution and unambiguous velocity.** Bin spacing, $v_{max}$, aliasing.
+4. **Windowing and scalloping.** Sidelobes, loss, and the straddle loss between bins.
+5. **The range-Doppler map and the gain budget.** The whole chain, step by step.
+6. **Peak finding and estimation.** Two-dimensional peaks, refinement, range-Doppler coupling, range at mid-CPI.
+7. **Dynamic range.** A limit that no amount of Doppler processing removes.
+
+*Why this order.* Item 1 gives the signal, item 2 the optimal processor for it, item 3 its basic limits, and item 4 how to trade sidelobes against loss. Only then is the full map (5) meaningful, and estimation (6) and its limitation (7) need the map.
+
+## M4.1 The slow-time signal
+
+**Problem it solves.** After pulse compression each pulse gives one complex number per range cell. A target's velocity is hidden in how these numbers change from pulse to pulse. We need an exact model of that sequence.
+
+**Terms.**
+- *Slow time:* time measured in whole pulses, $t_m=mT_{PRI}$, $m=0,\dots,N_p-1$.
+- *Fast time:* time inside a pulse (range). Pulse compression works in fast time, the Doppler FFT in slow time.
+- *Range cell:* one column of the compressed matrix $y[m,q]$.
+- $N_p=64$ pulses, $T_{PRI}=1/PRF=200\ \mu$s.
+
+**Derivation.** From M2, the echo of pulse $m$ is $a\,s(t-\tau)\,e^{j2\pi f_D(t+mT_{PRI})}$. After the matched filter, a target in cell $q_0$ contributes (noise-free)
+
+$$
+y[m,q_0]=a\,N\,e^{j\phi_0}\,e^{j2\pi f_D mT_{PRI}},
+$$
+
+because the filter peak is $aN$ (M3.3), and $e^{j\phi_0}$ collects the fixed phase (reflection phase and $e^{j2\pi f_D t}$ within the pulse). Every pulse has the *same amplitude*; only the phase advances by
+
+$$
+\Delta\phi=2\pi f_D T_{PRI}\quad\text{per pulse.}
+$$
+
+So the slow-time sequence is a sampled complex exponential (a tone) with frequency $f_D$ and sampling rate $PRF$.
+
+**Meaning and example.** $v=+9.375$ m/s gives $f_D=2v/\lambda=625$ Hz, so $\Delta\phi=2\pi\cdot625\cdot200\ \mu\text{s}=0.785$ rad $=45^\circ$ per pulse. After 8 pulses the phase has made one full turn.
+
+**Sanity check.** *Assumption:* the target stays in the same range cell for the whole CPI. It moves $v\,N_pT_{PRI}=15\cdot12.8\text{ ms}=0.19$ m for $v=15$ m/s, i.e. 2.6 % of a cell, which is negligible. Agreed.
+
+> **Key result:** $y[m,q_0]=aN\,e^{j\phi_0}e^{j2\pi f_DmT_{PRI}}$, a tone at $f_D$ sampled at the PRF.
+
+## M4.2 The DFT as a Doppler matched-filter bank
+
+**Problem it solves.** The samples in one cell are noisy. We want the optimal detector of a tone with unknown frequency, and we want to know how much SNR it gains.
+
+**Terms.**
+- *Coherent integration:* summing complex samples with the phase aligned, so signals add in amplitude and noise in power.
+- *Bin $p$:* output $Z[p]$ of the DFT, matched to Doppler $f_p=p\,PRF/N_p$.
+- $\sigma_y^2=N\sigma^2$: noise power per sample after the range filter (M3.4).
+
+**Derivation.** For one *known* $f_D$ the optimal detector is again the matched filter (M3.2): correlate the data with the conjugate of the expected tone,
+
+$$
+Z(f)=\sum_{m=0}^{N_p-1}y[m]\,e^{-j2\pi f mT_{PRI}}.
+$$
+
+The frequency is unknown, so we try a set of frequencies, one filter per hypothesis. Choosing $f_p=p/(N_pT_{PRI})$ gives exactly the DFT,
+
+$$
+Z[p]=\sum_{m=0}^{N_p-1}y[m]\,e^{-j2\pi pm/N_p},
+$$
+
+so *the DFT is a bank of $N_p$ matched filters*, and the FFT computes the whole bank cheaply. These tones are orthogonal, so the filters do not interfere.
+
+*Gain.* If the target tone is exactly at bin $p_0$, put $y[m]=A\,e^{j2\pi p_0m/N_p}+n[m]$ with $A=aN$:
+
+$$
+Z[p_0]=A\sum_{m}1+\sum_m n[m]=N_pA+\sum_mn[m].
+$$
+
+Signal power $=N_p^2|A|^2$. The noise terms are independent, so noise power $=N_p\sigma_y^2$. Hence
+
+$$
+\text{SNR}_{out}=\frac{N_p^2|A|^2}{N_p\sigma_y^2}=N_p\,\frac{|A|^2}{\sigma_y^2},\qquad G_{Doppler}=N_p=64\ \ (18.06\ \text{dB}).
+$$
+
+Together with the range filter ($N=400$, 26.02 dB) the total is $G=N\,N_p=25600$, **44.08 dB**.
+
+**Meaning and example.** With 64 pulses we can detect a target 18 dB weaker than in a single pulse. A target at $-16$ dB per sample has only 8.7 dB after the Hamming matched filter, which is *below* the 12.1 dB threshold ($P_{fa}=10^{-7}$), so one pulse cannot see it. After the Doppler FFT it has 24.6 dB, well above the threshold.
+
+**Sanity check.** *Second method:* the noise-only map power is $\sigma^2\sum|c|^2\sum w^2$ (`rd_noise_power`). The test generates 64×8000 noise samples and the mean map power agrees with the prediction within 2 %, for rectangular and Hamming windows. The exceedance probability of $3\sigma^2$ equals $e^{-3}$ within 5 %. Agreed. The measured peaks of the demo agree with the prediction to within 0.7 dB (see M4.7, the demo table).
+
+> **Key result:** $Z[p]=\sum_my[m]e^{-j2\pi pm/N_p}$ is a bank of $N_p$ matched filters. $G_{Doppler}=N_p$; total $=NN_p=44.08$ dB.
+
+## M4.3 Doppler resolution and unambiguous velocity
+
+**Problem it solves.** How close can two velocities be and still be told apart, and what is the largest velocity we can measure?
+
+**Terms.**
+- *Bin spacing* $\Delta f=PRF/N_p$.
+- *Velocity aliasing:* a Doppler frequency outside $[-PRF/2,PRF/2)$ is indistinguishable from one inside, because slow time is sampled at the PRF.
+
+**Derivation.** The DFT has $N_p$ bins over the sampling rate $PRF$:
+
+$$
+\Delta f=\frac{PRF}{N_p}=\frac{1}{N_pT_{PRI}}=\frac1{T_{CPI}},\qquad
+\Delta v=\frac{\lambda}{2}\Delta f=\frac{\lambda}{2T_{CPI}}.
+$$
+
+With $\lambda=3$ cm, $T_{CPI}=12.8$ ms: $\Delta f=78.125$ Hz and $\Delta v=1.172$ m/s. Resolution is the inverse of the observation time, exactly as range resolution is the inverse of the bandwidth.
+
+*Aliasing.* Pulse $m$ only samples the tone at $mT_{PRI}$. Frequencies $f_D$ and $f_D+k\,PRF$ give identical samples, because $e^{j2\pi kPRF\,mT_{PRI}}=e^{j2\pi km}=1$. So only $f_D\in[-PRF/2,PRF/2)$ is unambiguous:
+
+$$
+|v|<v_{max}=\frac{\lambda\,PRF}{4}=37.5\ \text{m/s},\qquad v_{app}=\big((v+v_{max})\bmod 2v_{max}\big)-v_{max}.
+$$
+
+(The apparent velocity repeats every $2v_{max}=75$ m/s.)
+
+**Meaning and example.** A target at $+50$ m/s appears at $-25$ m/s, since $50-75=-25$; one at $+75$ m/s appears as stationary. A fast target can therefore look like a slow, receding one. A higher PRF widens $v_{max}$ but lowers the unambiguous range $R_{max}=c/(2PRF)$; this trade-off is the range-Doppler dilemma.
+
+**Sanity check.** The test simulates $+50,\,75,\,-50$ m/s and reads $-25,\,0,\,+25$ m/s from the refined Doppler. Agreed (`test_velocity_aliasing`, figure below). *Two-target test:* two equal targets in one range cell are resolved for every relative phase at a separation of $2$ bins (2.34 m/s), as for range in M3. At 1 bin the result depends on the phase: in phase there is a clear null between them, in anti-phase they merge into one peak.
+
+> **Key result:** $\Delta v=\lambda/(2T_{CPI})=1.172$ m/s; $v_{max}=\lambda PRF/4=37.5$ m/s; velocities repeat every 75 m/s. Use $2\Delta v$ as the safe resolution.
+
+## M4.4 Windowing and scalloping
+
+**Problem it solves.** A tone that is not exactly on a bin leaks into all bins, and a strong target's leakage can hide weak ones. A target between bins is also measured too weak (*scalloping*).
+
+**Terms.**
+- *Dirichlet kernel:* the DFT response of a rectangular window.
+- *Scalloping loss:* the drop in peak amplitude for a tone halfway between bins.
+- *Slow-time window* $w[m]$: weights applied across the pulses before the FFT.
+
+**Derivation.** For a tone at $f=(p_0+\delta)\,\Delta f$ with $\delta\in[-\tfrac12,\tfrac12]$ bins, the rectangular-window bin amplitude at $p_0$ is
+
+$$
+|Z|=\Big|\sum_{m=0}^{N_p-1}e^{j2\pi\delta m/N_p}\Big|=\Big|\frac{\sin(\pi\delta)}{\sin(\pi\delta/N_p)}\Big|\approx N_p\,|\text{sinc}(\delta)|.
+$$
+
+At $\delta=\tfrac12$: $\text{sinc}(\tfrac12)=2/\pi=0.637$, i.e. $-3.92$ dB. At $\delta=\tfrac14$: $-0.91$ dB. With a window the numerator becomes $\sum w[m]e^{j2\pi\delta m/N_p}$. A window lowers the sidelobes (the first rectangular sidelobe is $-13.3$ dB) but widens the mainlobe, and costs SNR in the same way as in M3.8:
+
+$$
+G_w=\frac{|\sum_mw[m]|^2}{\sum_mw^2[m]},\qquad L_w=\frac{G_w}{N_p}.
+$$
+
+| Window | Loss $L_w$ | Scalloping at $\delta=\tfrac14$ | Scalloping at $\delta=\tfrac12$ |
+| ------ | ---------- | ------- | ------- |
+| Rectangular | 0 dB | $-0.91$ dB | $-3.92$ dB |
+| Hamming | $-1.39$ dB | $-0.42$ dB | $-1.72$ dB |
+| Hann | $-1.83$ dB | not computed | $-1.38$ dB |
+| Chebyshev 70 dB | $-2.18$ dB | $-0.3$ dB | $-1.2$ dB |
+
+**Meaning and example.** A window makes the response flatter across the bin, so the scalloping loss falls, but the whole peak is lower by $L_w$. The Hamming peak is $1.39$ dB lower at a bin centre, but it varies much less across the bin ($-1.72$ dB at half a bin against $-3.92$ dB), and its sidelobes are far lower.
+
+**Sanity check.** Formula against simulation: the rectangular scalloping at $0.25$ and $0.5$ bin from simulated data agrees with $-0.91$ and $-3.92$ dB within 0.15 dB (`test_scalloping_rect`). The window losses of the table equal the computed $|\sum w|^2/(N_p\sum w^2)$ (`test_window_gains_match_formulas`). The scalloping figure shows simulation and $\text{sinc}(\delta)$ on top of each other. Agreed.
+
+> **Key result:** rectangular scalloping $=\text{sinc}(\delta)$ ($-3.92$ dB at the worst point); window loss $L_w=|\sum w|^2/(N_p\sum w^2)$.
+
+## M4.5 The range-Doppler map and the gain budget
+
+**Problem it solves.** We need one function that goes from the data matrix to a map, and an accounting of what each step does to the noise and the target.
+
+**Terms.**
+- *Range-Doppler map:* $RD[p,q]=\sum_m w_D[m]\,y[m,q]\,e^{-j2\pi pm/N_p}$, with Doppler on one axis and range on the other.
+- *Cell:* one $(p,q)$ position. Neighbouring cells are correlated.
+
+**Algorithm.**
+1. Pulse-compress the complete data matrix (M3) with range window $w_R$ to get $y[m,q]$.
+2. Multiply each column by the Doppler window $w_D[m]$.
+3. FFT along the pulses (slow time) and `fftshift`, so that bin $N_p/2$ is zero Doppler.
+4. Axes: $R_q=c\,q/(2f_s)$ and $v_p=\tfrac{\lambda}{2}(p-N_p/2)PRF/N_p$.
+
+**Derivation of the levels.** For a target at an exact bin centre and range sample, using M3 and M4.2 with windows:
+
+$$
+P_{peak}=|a|^2\Big|\sum_kw_R[k]\Big|^2\Big|\sum_mw_D[m]\Big|^2,\qquad
+P_{noise}=\sigma^2\sum_kw_R^2[k]\sum_mw_D^2[m],
+$$
+
+and the detection threshold for a false-alarm probability $P_{fa}$ per cell, from the exponential law of $|RD|^2$ (M3.4), is $\gamma=P_{noise}\ln(1/P_{fa})$.
+
+**Gain budget (weak-target demo, Hamming/Hamming).**
+
+| Stage | Target 1 | Target 2 | Target 3 |
+| ----- | -------- | -------- | -------- |
+| Input SNR per sample | $-16$ dB | $-20$ dB | $-24$ dB |
+| After range filter | 8.7 dB | 4.7 dB | 0.7 dB |
+| After Doppler FFT | 24.6 dB | 21.4 dB | 16.7 dB |
+| Expected (formula) | 25.3 dB | 21.3 dB | 17.3 dB |
+| Threshold ($P_{fa}=10^{-7}$) | 12.1 dB | 12.1 dB | 12.1 dB |
+
+Here the SNR in the range-filter row refers to the matched-filter output power divided by its own noise power, and in the Doppler row it is $|RD|^2/P_{noise}$ of the map. Both are measured against the noise at the same stage, so the threshold is the same at each stage: $\ln(10^7)=16.1$, i.e. $12.1$ dB.
+
+**Sanity check.** The measured peak SNR of the three targets is within $0.7$ dB of the formula. The deviation is expected: a target is not exactly at a bin centre (up to 0.4 dB scalloping with a Hamming window), and the measurement contains noise. Agreed.
+
+> **Key result:** $P_{peak}=|a|^2|\sum w_R|^2|\sum w_D|^2$; $P_{noise}=\sigma^2\sum w_R^2\sum w_D^2$; threshold $P_{noise}\ln(1/P_{fa})$.
+
+## M4.6 Peak finding and estimation
+
+**Problem it solves.** The map has peaks that are large compared to their neighbours. We must find them and convert their position into range and velocity with better accuracy than the grid (7.5 m and 1.17 m/s).
+
+**Terms.**
+- *Local maximum:* a cell above all 8 neighbours in a $3\times3$ block; the Doppler axis wraps around, because it is periodic.
+- *Refinement:* location of the peak between grid points.
+
+**Algorithm.** (1) Keep cells above $\gamma$ that are local maxima. (2) Doppler: zero-pad the slow-time vector of the peak's range cell to 4096 points and fit a parabola around the maximum. (3) Range: band-limited FFT interpolation along the peak's Doppler row (M3.7). (4) Correct the range-Doppler coupling of the LFM chirp.
+
+**Coupling correction.** From M3.7, the compressed peak is displaced by $\Delta\tau=-f_D/k$. Adding $f_D/k$ back gives the delay. It is $1.67\cdot10^{3}/2\cdot10^{12}=0.83$ ns $=0.125$ m at $25$ m/s, and the measured $f_D$ from step 2 provides the correction:
+
+$$
+\hat\tau=\hat q/f_s+\hat f_D/k,\qquad\hat R=c\hat\tau/2,\qquad\hat v=\tfrac{\lambda}{2}\hat f_D.
+$$
+
+**The range refers to the middle of the CPI.** The Doppler FFT focuses on the target's mean position over $T_{CPI}$, not its position at pulse 0. An approaching target moves $v\,(N_p-1)T_{PRI}/2$ closer by the middle of the CPI, e.g. $0.126$ m for $v=20$ m/s. So the estimate is compared with $R_0-v(N_p-1)T_{PRI}/2$. This is a feature of the physics, not an error.
+
+**Sanity check.** Noise-free target at 4000 m, 20 m/s: the estimated range and velocity are $3999.874$ m and $19.99998$ m/s, within 0.02 m of the mid-CPI range (`test_estimates_noiseless_with_coupling_correction`). The correction moves the estimate by exactly $0.1$ m ($f_D/k$) towards the true value. Agreed. With noise (57 Monte Carlo runs of the weak scenario, all three targets found) the RMS errors against the mid-CPI range are:
+
+| Target | SNR after FFT | RMS range error | RMS velocity error |
+| ------ | ------------- | --------------- | ------------------ |
+| 1 | 24.6 dB | 0.18 m | 0.030 m/s |
+| 2 | 21.4 dB | 0.34 m | 0.047 m/s |
+| 3 | 16.7 dB | 0.45 m | 0.078 m/s |
+
+The biases are all below $0.07$ m. The errors grow as the SNR drops, as the theory in Milestone 6 (the CRLB) predicts. A single run, such as the demo's, therefore shows range errors of 0.1 to 0.2 m, which is a noise effect and not a bug.
+
+> **Key result:** $\hat R=\tfrac c2(\hat q/f_s+\hat f_D/k)$ refers to the middle of the CPI; $\hat v=\tfrac\lambda2\hat f_D$. Accuracy is a small fraction of a cell, limited by noise.
+
+## M4.7 Dynamic range
+
+**Problem it solves.** In the radar-equation scenario the 2 km target is far stronger than the others, as in a real scene. What does the map show?
+
+**Terms.** *Dynamic range:* the ratio between the strongest signal that can be processed and the weakest one that can be detected next to it.
+
+**What we observe.** The 2 km target reaches about 57–62 dB above the noise in the map, but the waveform's own sidelobes limit the useful range to about 45–50 dB. The sidelobe leakage of that one target extends over its range row and its Doppler column. The number of cells above the threshold, with 3 real targets:
+
+| Range window / Doppler window | Peaks above threshold |
+| ----------------------------- | --------------------- |
+| Rectangular / rectangular | 169 |
+| Hamming / Hamming | 32 |
+| Chebyshev 70 / Chebyshev 70 | 6 (3 real + 3 sidelobes in the strong target's row) |
+
+**Why.** Each window reduces the leakage, but the sidelobes of the strong target are still above the threshold, because the threshold is only 12 dB above the noise and the strong peak is almost 60 dB. Only a window that drops the sidelobes below the noise would give exactly 3 peaks. A better window costs SNR ($L_w$) and resolution. This is a trade-off that cannot be avoided, and it is the reason why real radars design the waveform and window together.
+
+**Consequence for the demo.** The main demo uses the weak-target scenario, where no target is strong enough to create sidelobes above the threshold, so the integration gain is shown clearly. The radar-equation scenario is kept in the figure below for the comparison of windows.
+
+> **Key result:** processing gain does not remove sidelobes. A strong target's leakage (about 57–62 dB here) can exceed the detection threshold in its row and column; windows reduce it at the cost of SNR and resolution.
+
+## M4.8 Implementation
+
+| Function / class | File | Purpose |
+| ---------------- | ---- | ------- |
+| `slow_time_weights`, `doppler_peak_gain`, `doppler_noise_gain`, `doppler_snr_gain`, `doppler_mismatch_loss_db` | `receiver/doppler_processing.py` | Window and its $\sum w$, $\sum w^2$, $G_w$, $L_w$ |
+| `doppler_fft(compressed, window, nfft)` | `receiver/doppler_processing.py` | FFT across pulses, shifted so that zero Doppler is in the middle |
+| `doppler_axis_hz`, `velocity_axis` | `receiver/doppler_processing.py` | $(p-N/2)PRF/N$ and $\lambda f/2$ |
+| `range_doppler_map(data, pulse, range_window, doppler_window)` | `receiver/doppler_processing.py` | Complete chain; returns the map and the compressed matrix |
+| `rd_noise_power`, `rd_peak_power` | `receiver/doppler_processing.py` | Analytic noise and peak levels of the map |
+| `find_rd_peaks(rd, noise, pfa)` | `receiver/doppler_processing.py` | Threshold plus $3\times3$ local maximum, Doppler axis wrapped |
+| `refine_doppler(z, prf, window, nfft, f_guess)` | `receiver/doppler_processing.py` | Zero-padded FFT plus parabola, result wrapped to $[-PRF/2,PRF/2)$ |
+| `estimate_targets(...)` | `receiver/doppler_processing.py` | Range and velocity of each peak, with coupling correction |
+
+Window names are the `scipy.signal.windows` names (symmetric), or a tuple such as `("chebwin", 70)`, or an array. (This milestone also made `pulse_compress` accept tuples.) The threshold detector is still the fixed-threshold preview; CFAR and ROC curves are Milestone 5.
+
+```bash
+python scripts/run_doppler_demo.py       # prints the tables above, saves results/figures/m4_*.png
+pytest                                   # 111 tests
+```
+
+## M4.9 Validation summary
+
+| Test group | What it proves | Result |
+| ---------- | -------------- | ------ |
+| Axes | Bin spacing $PRF/N_p$; $\Delta v=1.172$ m/s; zero Doppler in the middle | Pass |
+| Window figures | $G_w$, $L_w$ equal the formulas: $-1.39$, $-1.83$, $-2.18$ dB | Pass |
+| Peak at bin centre | $v=8\Delta v$ gives bin $N_p/2+8$, range index 800, $\lvert RD\rvert=NN_p$ | Pass |
+| Scalloping | $-0.91$ dB and $-3.92$ dB at 0.25 and 0.5 bin (0.15 dB) | Pass |
+| Aliasing | $50\to-25$, $75\to0$, $-50\to+25$ m/s | Pass |
+| Doppler accuracy | Noise-free refinement within 0.02 m/s | Pass |
+| Resolution | Two targets 2 bins apart resolved for four phases | Pass |
+| Noise in the map | Mean power equals $\sigma^2\sum c^2\sum w^2$ (2 %); exponential tail (5 %) | Pass |
+| False alarms | Noise only gives no peaks at $P_{fa}=10^{-7}$ | Pass |
+| Integration gain | Weak targets are below the threshold after the range filter and found after the Doppler FFT | Pass |
+| Estimation | Noise-free: mid-CPI range within 0.02 m; coupling correction equals $f_D/k=0.1$ m | Pass |
+| Input checks | Invalid $P_{fa}$ is rejected | Pass |
+
+All 111 tests pass (98 from Milestones 1 to 3, and 13 new).
+
+## M4.10 Results
+
+| | |
+| --- | --- |
+| <img src="results/figures/m4_range_doppler_map.png" alt="Range-Doppler map of three weak targets" width="100%"> | <img src="results/figures/m4_gain_cascade.png" alt="SNR after each processing stage" width="100%"> |
+| **Range-Doppler map.** Targets 16–24 dB below the noise per sample, three detections (red crosses) at the true positions (circles). | **Gain cascade.** Input, after the range filter (below the threshold), after the Doppler FFT (above it). |
+| <img src="results/figures/m4_doppler_windows.png" alt="Doppler spectrum for different windows" width="100%"> | <img src="results/figures/m4_scalloping.png" alt="Scalloping loss" width="100%"> |
+| **Windows.** Doppler sidelobes against mainlobe width for a target at exactly bin 8. | **Scalloping.** Simulation on top of $\text{sinc}(\delta)$ for the rectangular window; Hamming and Hann are flatter. |
+| <img src="results/figures/m4_doppler_resolution.png" alt="Doppler resolution of two targets" width="100%"> | <img src="results/figures/m4_velocity_ambiguity.png" alt="Velocity ambiguity" width="100%"> |
+| **Resolution.** Two equal targets 0.5 to 2 bins apart, three relative phases. | **Ambiguity.** Apparent against true velocity; it repeats every 75 m/s. |
+| <img src="results/figures/m4_window_comparison.png" alt="Window comparison on the radar-equation scenario" width="100%"> | |
+| **Dynamic range.** The radar-equation scenario with three window pairs: 169, 32 and 6 peaks above the threshold. | |
+
+## M4.11 Summary table of key results
+
+| Quantity | Formula | Value |
+| -------- | ------- | ----- |
+| Slow-time signal | $aN\,e^{j2\pi f_DmT_{PRI}}$ | tone at $f_D$ |
+| Integration gain | $N_p$ | 64 (18.06 dB) |
+| Total gain, rect/rect | $NN_p$ | 25600 (44.08 dB) |
+| Doppler bin | $PRF/N_p$ | 78.125 Hz |
+| Velocity resolution | $\lambda/(2T_{CPI})$ | 1.172 m/s |
+| Unambiguous velocity | $\lambda PRF/4$ | $\pm37.5$ m/s (repeats every 75 m/s) |
+| Rect scalloping | $\text{sinc}(\delta)$ | $-3.92$ dB at half a bin |
+| Hamming loss (slow time) | $\lvert\sum w\rvert^2/(N_p\sum w^2)$ | $-1.39$ dB |
+| Map noise power | $\sigma^2\sum w_R^2\sum w_D^2$ | |
+| Coupling correction | $f_D/k$ | 0.125 m at 25 m/s |
+
+## M4.12 Formula sheet
+
+$$
+y[m,q_0]=aN\,e^{j\phi_0}e^{j2\pi f_DmT_{PRI}},\qquad
+RD[p,q]=\sum_{m=0}^{N_p-1}w_D[m]\,y[m,q]\,e^{-j2\pi pm/N_p}
+$$
+
+$$
+f_D=\frac{2v}{\lambda},\qquad \Delta f=\frac{PRF}{N_p},\qquad \Delta v=\frac{\lambda}{2T_{CPI}},\qquad v_{max}=\frac{\lambda PRF}{4}
+$$
+
+$$
+G_w=\frac{|\sum w|^2}{\sum w^2},\qquad |Z(\delta)|\approx N_p|\text{sinc}(\delta)|,\qquad \gamma=P_{noise}\ln\frac1{P_{fa}}
+$$
+
+$$
+\hat R=\frac c2\Big(\frac{\hat q}{f_s}+\frac{\hat f_D}{k}\Big),\qquad \hat v=\frac\lambda2\hat f_D
+$$
+
+## M4.13 Common mistakes and limitations
+
+**Common mistakes**
+- Using the Doppler gain $N_p$ when a window is applied. Use $|\sum w|^2/\sum w^2$.
+- Forgetting `fftshift`: without it, zero Doppler is at bin 0 and negative velocities are in the upper half.
+- Taking the apparent velocity as the true one. Anything beyond $\pm37.5$ m/s is folded back.
+- Comparing the estimated range with the range at pulse 0. The estimate refers to the middle of the CPI.
+- Treating a peak next to a very strong target as a real target. It can be leakage (M4.7).
+- Reading the 1.17 m/s bin spacing as guaranteed resolution; use $2\Delta v$.
+
+**Limitations of Milestone 4**
+- The detector is still a fixed threshold with known noise power; CFAR and ROC curves are Milestone 5.
+- The target stays in one range cell during the CPI (no range migration), and has a constant velocity (no acceleration, which would spread it over bins).
+- Velocity ambiguity is observed but not resolved. Resolving it needs a second PRF.
+- Peaks from the same strong target (leakage) are not suppressed.
+- Accuracy results are measured by Monte Carlo here; the theoretical bound (CRLB) is Milestone 6.
+
+**Next: Milestone 5 (Statistical detection).** We will replace the fixed threshold by a proper detector: hypothesis testing and the Neyman-Pearson criterion, then CA-CFAR and OS-CFAR that adapt to the local noise, and ROC curves of detection probability against false-alarm probability.
