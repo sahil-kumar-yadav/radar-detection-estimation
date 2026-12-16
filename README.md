@@ -14,7 +14,7 @@ This README is a living document. It is written **milestone by milestone**: ever
 | M2 | Target and channel simulation | Complete |
 | M3 | Receiver and matched filtering | Complete |
 | M4 | Doppler processing | Complete |
-| M5 | Statistical detection | Planned |
+| M5 | Statistical detection | Complete |
 | M6 | Parameter estimation | Planned |
 | M7 | Advanced scenarios and validation | Planned |
 | M8 | Integration and demonstration | Planned |
@@ -377,6 +377,7 @@ Each milestone below is appended when it is completed.
 - [Milestone 2: Target and channel simulation](#milestone-2--target-and-channel-simulation)
 - [Milestone 3: Receiver and matched filtering](#milestone-3--receiver-and-matched-filtering)
 - [Milestone 4: Doppler processing and the range-Doppler map](#milestone-4--doppler-processing-and-the-range-doppler-map)
+- [Milestone 5: Statistical detection: Neyman-Pearson, ROC and CFAR](#milestone-5--statistical-detection-neyman-pearson-roc-and-cfar)
 
 ---
 
@@ -2366,3 +2367,427 @@ $$
 - Accuracy results are measured by Monte Carlo here; the theoretical bound (CRLB) is Milestone 6.
 
 **Next: Milestone 5 (Statistical detection).** We will replace the fixed threshold by a proper detector: hypothesis testing and the Neyman-Pearson criterion, then CA-CFAR and OS-CFAR that adapt to the local noise, and ROC curves of detection probability against false-alarm probability.
+
+---
+
+# Milestone 5 — Statistical detection: Neyman-Pearson, ROC and CFAR
+
+**Deliverable:** a statistical detection engine. The range-Doppler map of Milestone 4 is turned into detections with a *guaranteed* false-alarm probability. We derive the optimal (Neyman-Pearson) test, the exact $P_d$ and $P_{fa}$ formulas, ROC curves, and two adaptive detectors (CA-CFAR and OS-CFAR) for noise whose level is not known. All results are checked by Monte Carlo simulation.
+
+| Item | Value |
+| ---- | ----- |
+| Code | `src/radar/detection/hypothesis_testing.py`, `src/radar/detection/cfar.py`, `src/radar/visualization/detection_plots.py` |
+| Entry point | `scripts/run_detection_demo.py` (about 25 s) |
+| Tests | `tests/test_detection.py` (23 new tests; 134 in total, all passing) |
+| Figures | `results/figures/m5_*.png` |
+
+## M5.0 Learning roadmap
+
+1. **Detection as hypothesis testing.** The two hypotheses and the two kinds of error.
+2. **The Neyman-Pearson test.** The best possible detector, and why it reduces to "compare $\lvert z\rvert^2$ with a threshold".
+3. **$P_{fa}$, $P_d$ and the required SNR.** Exact formulas for a constant and a fluctuating target.
+4. **ROC curves.** The whole trade-off in one picture.
+5. **Matched filter against energy detector.** A detection-theory proof that the correlation of M3 is needed.
+6. **CA-CFAR.** What to do when the noise level is not known; derivation of the threshold factor and the CFAR loss.
+7. **OS-CFAR.** Robustness against other targets in the training cells.
+8. **CFAR on our real map.** Correlated cells, the effective number of cells, calibration.
+9. **Demonstrations.** Changing noise level and masking.
+
+*Why this order.* Items 1 to 3 give the optimal detector when the noise power is known, item 4 and 5 show how to read its performance, and items 6 to 9 remove the unrealistic assumption "the noise power is known".
+
+## M5.1 The detection problem
+
+**Problem it solves.** After M3 and M4 every cell of the range-Doppler map holds one complex number $z$. We must decide, cell by cell, whether it contains a target. This is a decision under uncertainty, so we need a precise model of the two possibilities.
+
+**Terms.**
+- *Hypothesis $H_0$:* only noise is present. *Hypothesis $H_1$:* a target and noise are present.
+- *False alarm:* deciding $H_1$ when $H_0$ is true; probability $P_{fa}$. *Detection:* deciding $H_1$ when $H_1$ is true; probability $P_d$. *Miss:* $1-P_d$.
+- *SNR in the cell:* $S=A^2/\sigma^2$, with $A$ the target amplitude and $\sigma^2$ the noise power *in that cell of the map* (including all gains of M3 and M4).
+
+**Model.** From M3.4 and M4.5 the noise in the map is circular complex Gaussian, so
+
+$$
+H_0:\ z=n,\qquad H_1:\ z=A\,e^{j\phi}+n,\qquad n\sim\mathcal{CN}(0,\sigma^2).
+$$
+
+The phase $\phi$ is unknown (it depends on the exact range to a fraction of a wavelength of 3 cm). The two densities are
+
+$$
+p(z\mid H_0)=\frac1{\pi\sigma^2}e^{-\lvert z\rvert^2/\sigma^2},\qquad
+p(z\mid H_1)=\frac1{\pi\sigma^2}e^{-\lvert z-Ae^{j\phi}\rvert^2/\sigma^2}.
+$$
+
+**Meaning.** Miss and false alarm cannot both be made small by just choosing a different threshold: lowering the threshold raises both $P_d$ and $P_{fa}$. A radar has a fixed budget for false alarms (for example one per scan), so the design problem is: *maximise $P_d$ for a given $P_{fa}$*.
+
+> **Key result:** $H_0:z=n$ against $H_1:z=Ae^{j\phi}+n$; the goal is the largest $P_d$ at a fixed $P_{fa}$.
+
+## M5.2 The Neyman-Pearson test
+
+**Problem it solves.** Among all possible decision rules, which one has the highest $P_d$ for a given $P_{fa}$?
+
+**Terms.**
+- *Likelihood ratio* $\Lambda(z)=p(z\mid H_1)/p(z\mid H_0)$.
+- *Neyman-Pearson lemma:* the rule "decide $H_1$ if $\Lambda(z)>\eta$", with $\eta$ chosen so that $P(\Lambda>\eta\mid H_0)=P_{fa}$, is the most powerful test. (No other rule with the same $P_{fa}$ has a higher $P_d$.)
+
+**Derivation (known phase first).**
+
+$$
+\ln\Lambda(z)=\frac{-\lvert z-Ae^{j\phi}\rvert^2+\lvert z\rvert^2}{\sigma^2}
+=\frac{2A\,\mathrm{Re}\{e^{-j\phi}z\}-A^2}{\sigma^2}.
+$$
+
+Everything except $\mathrm{Re}\{e^{-j\phi}z\}$ is a constant, so the test is "compare $\mathrm{Re}\{e^{-j\phi}z\}$ with a threshold". This is the coherent detector, and it also shows that the matched filter of M3 (correlation with the known signal) is the sufficient statistic.
+
+*Unknown phase.* Average $p(z\mid H_1)$ over $\phi$ uniform in $[0,2\pi)$. Write $z=\lvert z\rvert e^{j\theta}$:
+
+$$
+\Lambda(z)=\frac1{2\pi}\int_0^{2\pi}\exp\!\Big(\frac{2A\lvert z\rvert\cos(\theta-\phi)-A^2}{\sigma^2}\Big)d\phi
+=e^{-A^2/\sigma^2}\,I_0\!\Big(\frac{2A\lvert z\rvert}{\sigma^2}\Big),
+$$
+
+where $I_0$ is the modified Bessel function. $I_0$ is a strictly increasing function of $\lvert z\rvert$, so $\Lambda>\eta$ is equivalent to $\lvert z\rvert^2>\gamma$ for some $\gamma$. The optimal detector is a **square-law detector with a threshold**:
+
+$$
+\lvert z\rvert^2\ \underset{H_0}{\overset{H_1}{\gtrless}}\ \gamma.
+$$
+
+The same test is optimal for *every* value of $A$, so the threshold does not need the target amplitude (a "uniformly most powerful" test for this model). This is why a radar can set its threshold without knowing the target.
+
+**Sanity check.** *Limit:* for $A\to0$, $\Lambda\to1$ and the test carries no information, as expected. The test of M3 ($\lvert y\rvert^2>N\sigma^2\ln(1/P_{fa})$) is exactly this test at the output of the matched filter. Agreed.
+
+> **Key result:** the Neyman-Pearson detector is the square-law detector $\lvert z\rvert^2>\gamma$ with $\gamma$ set by $P_{fa}$ only.
+
+## M5.3 $P_{fa}$, $P_d$ and the required SNR
+
+**Problem it solves.** We must set $\gamma$ from the allowed $P_{fa}$ and then predict $P_d$ for a given SNR.
+
+**Terms.**
+- *Swerling 0 (constant target):* $A$ is fixed. *Swerling 1 (fluctuating target):* $A$ is a complex Gaussian, so $\lvert A\rvert^2$ is exponential with mean $S\sigma^2$; this is a typical aircraft whose echo changes with aspect angle.
+- *Marcum Q function* $Q_1(a,b)$: the tail probability of a Rician variable.
+
+**Derivation.**
+
+*False alarm.* Under $H_0$, $\lvert z\rvert^2$ is exponential with mean $\sigma^2$ (M3.4):
+
+$$
+P_{fa}=P(\lvert z\rvert^2>\gamma\mid H_0)=e^{-\gamma/\sigma^2}\quad\Longrightarrow\quad\gamma=\sigma^2\ln\frac1{P_{fa}}.
+$$
+
+*Constant target.* Under $H_1$, $2\lvert z\rvert^2/\sigma^2$ is non-central chi-square with 2 degrees of freedom and non-centrality $2S$, so
+
+$$
+P_d=Q_1\!\Big(\sqrt{2S},\ \sqrt{2\ln(1/P_{fa})}\Big).
+$$
+
+*Fluctuating target.* Now $z\sim\mathcal{CN}(0,\sigma^2(1+S))$, so $\lvert z\rvert^2$ is again exponential, with mean $\sigma^2(1+S)$:
+
+$$
+P_d=\exp\!\Big(-\frac{\gamma}{\sigma^2(1+S)}\Big)=P_{fa}^{\,1/(1+S)}.
+$$
+
+**Meaning and example.** For $P_{fa}=10^{-6}$ we get $\gamma=13.8\,\sigma^2$ (11.4 dB above the noise power). A fluctuating target needs much more SNR than a constant one, because the probability of a deep fade is high: the curve of $P_d$ is flat.
+
+| $P_d$ | $P_{fa}$ | Constant target | Fluctuating target |
+| ----- | -------- | --------------- | ------------------ |
+| 0.5 | $10^{-4}$ | 9.40 dB | 10.89 dB |
+| 0.5 | $10^{-6}$ | 11.24 dB | 12.77 dB |
+| 0.9 | $10^{-4}$ | 11.75 dB | 19.37 dB |
+| 0.9 | $10^{-6}$ | 13.18 dB | 21.14 dB |
+| 0.9 | $10^{-8}$ | 14.23 dB | 22.40 dB |
+| 0.99 | $10^{-6}$ | 14.49 dB | 31.38 dB |
+
+**Sanity checks.** (1) *Limit:* with $S=0$, both formulas give $P_d=P_{fa}$. (2) *Second method:* Monte Carlo on one cell (200 000 trials per point, 18 SNR points). The largest difference between measured and theoretical $P_d$ is 0.0016, for the three $P_{fa}$ values. For the fluctuating target at 16 dB and $P_{fa}=10^{-4}$, theory gives 0.7980 and the simulation 0.7995. (3) The noise-only false-alarm rate of 2 million complex samples agrees with $e^{-\gamma/\sigma^2}$ within 10 %. Agreed.
+
+> **Key result:** $\gamma=\sigma^2\ln(1/P_{fa})$; $P_d=Q_1(\sqrt{2S},\sqrt{2\ln(1/P_{fa})})$ (constant) and $P_d=P_{fa}^{1/(1+S)}$ (fluctuating). For $P_d=0.9$, $P_{fa}=10^{-6}$: 13.2 dB and 21.1 dB.
+
+## M5.4 ROC curves
+
+**Problem it solves.** One plot that shows the performance of a detector at all thresholds.
+
+**Terms.** *ROC (receiver operating characteristic):* the curve of $P_d$ against $P_{fa}$ as the threshold $\gamma$ moves from $\infty$ (point $(0,0)$) to $0$ (point $(1,1)$), for a given SNR.
+
+**How to read it.** From the formulas of M5.3, for a given $S$ we compute the pair $(P_{fa}(\gamma),P_d(\gamma))$ for each $\gamma$. The curve is always increasing and above the diagonal $P_d=P_{fa}$ (the "coin toss" line). A higher SNR bends the curve towards the top-left corner. The Neyman-Pearson lemma says that no other detector has a ROC curve above the one of the square-law detector.
+
+**Meaning and example.** At 11 dB and $P_{fa}=10^{-4}$ a constant target is detected with $P_d=0.80$. At the same SNR and $P_{fa}$ a fluctuating target has only $0.51$ (read from the figure), because of the fades. The dots in the figure are Monte Carlo measurements and lie on the curves.
+
+**Sanity check.** Monotonicity and the limits $P_d\to1$ for $P_{fa}\to1$ are tested (`test_roc_is_monotone`), and the Monte Carlo points agree with the theory (M5.3).
+
+> **Key result:** a ROC curve is the parametric curve $(P_{fa}(\gamma),P_d(\gamma))$; higher SNR moves it towards the top-left; the NP detector is the upper envelope of all detectors.
+
+## M5.5 Matched filter against energy detector
+
+**Problem it solves.** Is the correlation of M3 really necessary? We could also just sum the energy of the 400 samples of the pulse without knowing the waveform.
+
+**Terms.** *Energy detector:* $T=\sum_{i=1}^{N}\lvert x_i\rvert^2$ compared with a threshold; it does not use the waveform (non-coherent). It is optimal only when the signal is a random Gaussian waveform.
+
+**Derivation.** With the statistic scaled by $2/\sigma^2$: $T\sim\chi^2_{2N}$ under $H_0$ and non-central $\chi^2_{2N}$ with non-centrality $2NS_1$ under $H_1$, where $S_1$ is the SNR per sample. The threshold is the $(1-P_{fa})$ quantile of $\chi^2_{2N}$. The matched filter, by M3.2, has output SNR $N S_1$ and then uses the single-cell formulas of M5.3.
+
+**Meaning and example.** For $N=400$, $P_{fa}=10^{-6}$ and $P_d=0.9$, the matched filter needs an input SNR of $-12.84$ dB per sample (that is $13.18-26.02$). The energy detector needs $-4.71$ dB. *The matched filter is 8.1 dB better.* Energy detection loses because the noise in the samples that do not carry signal energy is also integrated, and because it cannot use the known phase structure.
+
+**Sanity check.** *Limit:* for $N=1$ both detectors are the same square-law test; the test confirms that the energy-detector formula equals $P_d$ of M5.3 (`test_matched_filter_beats_energy_detector`). Agreed.
+
+> **Key result:** matched-filter detector: $S_{out}=NS_1$; energy detector needs about 8 dB more input SNR for $N=400$ ($P_d=0.9$, $P_{fa}=10^{-6}$).
+
+## M5.6 Why a fixed threshold is not enough
+
+**Problem it solves.** $\gamma=\sigma^2\ln(1/P_{fa})$ needs the noise power $\sigma^2$. In M3 and M4 we simply knew it. A real receiver does not: noise changes with temperature, with interference, with jammers and with sea or ground clutter, and it changes along range.
+
+**What happens.** If the real noise is $\kappa\sigma^2$ and the threshold is designed for $\sigma^2$, the false-alarm rate becomes $P_{fa}^{1/\kappa}$. For $P_{fa}=10^{-6}$ and $\kappa=10$ (10 dB more noise) this is $10^{-0.6}=0.25$: **a quarter of all cells are false alarms**, instead of one in a million. Setting the threshold for the highest noise instead loses sensitivity everywhere else.
+
+**Idea of CFAR (constant false alarm rate).** Estimate the noise level around every cell under test (CUT) from its neighbours, the *training cells*, and multiply it by a factor $\alpha$ chosen only from $P_{fa}$ and the number of training cells. The *guard cells* next to the CUT are left out, because a target's own mainlobe spreads into them (M3.6 and M4.4) and would raise the estimate.
+
+> **Key result:** a threshold designed for the wrong noise level changes $P_{fa}$ to $P_{fa}^{1/\kappa}$; CFAR estimates the level from training cells.
+
+## M5.7 CA-CFAR (cell-averaging)
+
+**Problem it solves.** Derive the factor $\alpha$ so that the false-alarm probability is *exactly* $P_{fa}$ whatever the (unknown) noise level, and find the price of estimating the noise.
+
+**Terms.**
+- $N$: number of training cells; $Z=\sum_{i=1}^{N}x_i$ their summed power, $x_i$ i.i.d. exponential with unknown mean $\sigma^2$.
+- *CA-CFAR threshold:* $\gamma=\alpha\,Z/N$.
+- *CFAR loss:* the extra SNR needed, compared with a detector that knows $\sigma^2$, for the same $P_d$ and $P_{fa}$.
+
+**Derivation.** Conditioned on $Z$, the false-alarm probability of the CUT is $e^{-\gamma/\sigma^2}=e^{-\alpha Z/(N\sigma^2)}$. $Z/\sigma^2$ is Gamma-distributed with $N$ degrees of freedom, and for such a variable $E[e^{-sX}]=(1+s)^{-N}$. Hence
+
+$$
+P_{fa}=E\big[e^{-\alpha Z/(N\sigma^2)}\big]=\Big(1+\frac{\alpha}{N}\Big)^{-N}
+\quad\Longrightarrow\quad
+\boxed{\alpha=N\big(P_{fa}^{-1/N}-1\big)}.
+$$
+
+$\sigma^2$ has disappeared from the result: the false-alarm rate is *constant*. For a fluctuating target the CUT is exponential with mean $\sigma^2(1+S)$, and the same steps give
+
+$$
+P_d=\Big(1+\frac{\alpha}{N(1+S)}\Big)^{-N}.
+$$
+
+**Meaning and example.** For $N\to\infty$, $P_{fa}^{-1/N}-1\approx\ln(1/P_{fa})/N$, so $\alpha\to\ln(1/P_{fa})$: the known-noise threshold of M5.3. For a finite $N$, $\alpha$ is larger, because the estimate itself is noisy, and a larger threshold costs sensitivity:
+
+| $N$ | $\alpha$ ($P_{fa}=10^{-6}$) | CFAR loss at $P_d=0.9$ (fluctuating) |
+| --- | ------------------------- | ------------------------------------ |
+| 8 | 36.99 | 4.27 dB |
+| 16 | 21.94 | 2.01 dB |
+| 32 | 17.28 | 0.97 dB |
+| 64 | 15.42 | 0.48 dB |
+| 140 | 14.52 | 0.22 dB |
+| 324 | 14.11 | 0.09 dB |
+| $\infty$ | 13.82 | 0 |
+
+**Sanity checks.** (1) *Limit* $N\to\infty$ agrees (`test_ca_alpha_formula_and_limit`); $S=0$ gives $P_d=P_{fa}$. (2) *Monte Carlo:* on 524 288 independent exponential cells the measured false-alarm rate at $P_{fa}=10^{-3}$ is within 12 % of the design value. (3) *Scale invariance:* multiplying all data by 100 gives exactly the same detections for CA-CFAR, while the fixed threshold produces more than 50 times more false alarms (`test_cfar_is_scale_invariant_and_fixed_threshold_is_not`). Agreed.
+
+> **Key result:** $\alpha=N(P_{fa}^{-1/N}-1)$ gives a constant false-alarm rate for any noise level; the price is the CFAR loss, which falls with $N$ (1 dB at $N=32$, 0.2 dB at $N=140$).
+
+## M5.8 OS-CFAR (ordered statistic)
+
+**Problem it solves.** CA-CFAR assumes that the training cells contain only noise. If another target is there, it raises the average and *masks* the target under test. OS-CFAR uses an order statistic instead of the mean.
+
+**Terms.** *Order statistic:* sort the $N$ training cells, $x_{(1)}\le\dots\le x_{(N)}$, and use $x_{(k)}$. A typical choice is $k=0.75\,N$. *Masking:* a missed target caused by an interfering target in the training cells.
+
+**Derivation.** The threshold is $\gamma=\alpha\,x_{(k)}$. For $N$ i.i.d. exponential cells with mean $\sigma^2=1$ the order statistic can be written as a sum of independent exponential variables (the Rényi representation):
+
+$$
+x_{(k)}=\sum_{i=0}^{k-1}\frac{E_i}{N-i},\qquad E_i\ \text{i.i.d. exponential(1)}.
+$$
+
+Then, using $E[e^{-sE}]=1/(1+s)$ for each term,
+
+$$
+P_{fa}=E\big[e^{-\alpha x_{(k)}}\big]=\prod_{i=0}^{k-1}\frac{N-i}{N-i+\alpha},
+$$
+
+which is solved numerically for $\alpha$ (`os_cfar_alpha`). Again $\sigma^2$ cancels, so the rate is constant. Check for $k=1$: $P_{fa}=N/(N+\alpha)$, which is the formula for the smallest of $N$ exponentials, as it should be.
+
+**Meaning and example.** With $N=140$ and $k=105$ at most $35$ cells can be much larger than the rest without changing $x_{(105)}$. One strong target occupies only one or two training cells, so OS-CFAR ignores it. The price is a slightly higher CFAR loss than CA in homogeneous noise.
+
+**Sanity check.** *Monte Carlo:* on independent cells the false-alarm rate at $10^{-3}$ is within 12 % of design; the root of the product formula satisfies the equation to $10^{-6}$ (`test_os_alpha_solves_pfa_equation`). The masking experiment is in M5.10. Agreed.
+
+> **Key result:** $P_{fa}=\prod_{i=0}^{k-1}\frac{N-i}{N-i+\alpha}$; OS-CFAR is not affected by up to $N-k$ interfering cells.
+
+## M5.9 CFAR on the real map: correlated cells
+
+**Problem it solves.** The derivations above assume that the $N$ training cells are *independent*. In our map they are not: the range sampling is $f_s=2B$ (neighbouring range cells have correlation $0.64$ before windowing, M3.4), and the windows spread each target and each noise value over several cells. What does this do to $P_{fa}$?
+
+**Terms.**
+- *Effective number of cells* $N_{eff}$: the number of independent cells that would give the same variance of the training mean.
+
+**What we observe.** Noise-only maps (10 maps of $64\times3200$, 2 048 000 cells, Hamming windows) with the design $P_{fa}=10^{-4}$ and $N=140$:
+
+| Detector | Measured $P_{fa}$ / design |
+| -------- | -------------------------- |
+| fixed threshold, known noise | 0.92 |
+| CA-CFAR, $\alpha$ from $N=140$ | **2.95** |
+| OS-CFAR, $\alpha$ from $N=140$ | **2.84** |
+
+The false-alarm rate is about three times too high. The training mean has a larger variance than for independent cells, so the formula of M5.7 underestimates $\alpha$.
+
+**Derivation of $N_{eff}$.** For the mean of $N$ exponential variables with power correlation $\lvert\rho_{ij}\rvert^2$ ($\rho_{ij}$ is the complex correlation of cells $i$ and $j$):
+
+$$
+\mathrm{Var}(\bar x)=\frac{\sigma^4}{N^2}\sum_{i,j}\lvert\rho_{ij}\rvert^2\ \equiv\ \frac{\sigma^4}{N_{eff}}
+\quad\Longrightarrow\quad
+N_{eff}=\frac{N^2}{\sum_{i,j}\lvert\rho_{ij}\rvert^2}.
+$$
+
+The correlation of our map is separable: $\rho=r_R(\Delta q)\,r_D(\Delta p)$ with $r_R$ the normalised autocorrelation of the (windowed) matched-filter taps and $r_D(\Delta p)=\sum_mw^2[m]e^{j2\pi\Delta p\,m/N_p}/\sum_mw^2[m]$. The double sum is evaluated with the number of cell pairs for each lag (`effective_training_cells`). Then $\alpha$ is taken from M5.7 with $N_{eff}$ in place of $N$ (the Gamma distribution with the same mean and variance).
+
+**Results.** For the footprint used here (guard $\pm3$ range, $\pm2$ Doppler cells; training $\pm12$, $\pm3$; $N=140$): $N_{eff}=25.9$ with Hamming windows and $75.9$ with no windows, i.e. much smaller than 140. For $P_{fa}=10^{-4}$:
+
+| Detector | $\alpha$ | Measured $P_{fa}$ / design |
+| -------- | -------- | -------------------------- |
+| CA, $N=140$ | 9.52 | 2.95 |
+| CA, $N_{eff}=25.9$ | 11.06 | **0.98** |
+| CA, Monte Carlo calibrated | 10.79 | 1.13 |
+| OS, $N=140$ | 7.05 | 2.84 |
+| OS, Monte Carlo calibrated | 8.02 | **1.08** |
+
+*Calibration.* The factor $\alpha$ is the $(1-P_{fa})$ quantile of "cell power divided by its noise estimate" over noise-only maps (`calibrate_alpha`; 40 maps, 8.2 million cells). It uses the real statistics of the map and has no model assumption, and the numbers above are measured on *separate* test maps.
+
+A first attempt to use the same $N_{eff}$ idea for OS-CFAR (smaller $N$ and a proportional rank $k$) over-corrected: the measured rate was only 0.2 to 0.35 of the design value. It is therefore not used; OS-CFAR uses the Monte Carlo calibration.
+
+**Meaning.** The CFAR property (rate independent of the noise level) still holds exactly under correlation, since scaling the data scales all the cells equally; only the *value* of the rate shifts. The effective number of cells ($\approx26$) also gives the real CFAR loss: about $1.2$ dB at $P_{fa}=10^{-6}$ (fluctuating target, $P_d=0.9$), not the $0.22$ dB of $N=140$. Using a larger training region reduces it.
+
+**Sanity checks.** $N_{eff}$ is below $N$, and smaller with Hamming than without (`test_effective_training_cells`); with the design $N$, 5 noise maps give a rate more than 1.4 times the design, and with $N_{eff}$ the rate is within 25 % of it (`test_correlated_noise_needs_n_eff`); calibrated OS-CFAR on separate maps is within 30 % (`test_calibrated_alpha_on_correlated_noise`). Agreed.
+
+> **Key result:** correlation between cells makes the textbook $\alpha$ too small (3 times too many false alarms here). Use $N_{eff}=N^2/\sum\lvert\rho_{ij}\rvert^2$ for CA-CFAR, or calibrate $\alpha$ by Monte Carlo (CA and OS).
+
+## M5.10 CFAR on the range-Doppler map: two demonstrations
+
+**Algorithm (2-D CFAR).**
+1. Power map $P=\lvert RD\rvert^2$ (M4).
+2. For every cell, the training region is a $7\times25$ rectangle (Doppler $\times$ range) around it, minus the $5\times7$ guard rectangle in the middle: $N=175-35=140$ cells.
+3. Noise estimate: mean (CA) or the 105th smallest value (OS), computed for all cells at once with a filter (periodic in Doppler, mirrored at the range edges).
+4. Threshold $=\alpha\times$ estimate; keep detected cells that are local maxima (one peak per target).
+5. $\alpha$ from the $P_{fa}$ with $N_{eff}$ (CA) or the calibration (OS). Both demos below use calibrated $\alpha$ for $P_{fa}=10^{-5}$ ($\alpha_{CA}=14.12$, $\alpha_{OS}=10.29$).
+
+**Demo A: the noise level changes along range.** Three targets at 2, 5 and 8 km with $-14$, $-21$ and $-4$ dB per sample; noise power is multiplied by 10 beyond 6 km (like a jammer or a clutter region). After processing the three targets have about $26.6$, $19.6$ and $26.6$ dB above the *local* noise.
+
+| Detector | Cells above threshold | Peaks | True targets found | False peaks |
+| -------- | --------------------- | ----- | ------------------ | ----------- |
+| fixed, designed for the quiet region | 35 810 | 5 152 | 3 | **5 149** |
+| fixed, designed for the noisy region | 22 | 3 | **2** | 1 |
+| CA-CFAR | 30 | 4 | 3 | 1 |
+| OS-CFAR | 39 | 6 | 3 | 3 |
+
+The fixed threshold has to choose: either it is right in the quiet region and floods the noisy region with false alarms (as M5.6 predicts), or it is right in the noisy region and misses the 5 km target, which is $20.6\,\text{dB}$ against the raised threshold. Both CFAR detectors adapt within a few cells of the step and find all three. The false peaks of CFAR (1 to 3 in $205\,000$ cells each; about 2 are expected at $P_{fa}=10^{-5}$) are ordinary noise exceedances.
+
+**Demo B: masking.** A strong target (about $39$ dB) at 3000 m and a weak one ($23.9$ dB) at 3030 m, 8 range cells away in the same Doppler row (so inside the training region):
+
+| Detector | Threshold at the weak target | Weak target power | Targets found |
+| -------- | ---------------------------- | ----------------- | ------------- |
+| fixed (known noise) | 10.6 dB | 23.9 dB | 2 of 2 |
+| CA-CFAR | **35.3 dB** | 23.9 dB | **1 of 2** |
+| OS-CFAR | 11.2 dB | 23.9 dB | 2 of 2 |
+
+The strong target adds about $10^{3.9}/140\approx55$ noise units to the CA mean and lifts the threshold by 24 dB, so the weak target is masked. OS-CFAR does not notice it. (The fixed threshold also finds both targets, but only because the noise is known and uniform; see Demo A.)
+
+**Sanity checks.** CFAR holds its rate when the noise steps by 10 dB, while the fixed threshold fails (`test_cfar_holds_pfa_when_noise_level_steps`). The masking result is reproduced by the test `test_ca_masked_by_interferer_but_os_is_not`. The weak-target scenario of M4 (three targets 16 to 17 dB below the noise per sample) is found by CA-CFAR with $N_{eff}$ (`test_end_to_end_weak_targets_with_ca_cfar`). Agreed.
+
+> **Key result:** CFAR keeps $P_{fa}$ when the noise level changes (fixed threshold: 5 149 false peaks or a missed target); OS-CFAR also survives a nearby interfering target where CA-CFAR masks the weak target.
+
+## M5.11 Implementation
+
+| Function / class | File | Purpose |
+| ---------------- | ---- | ------- |
+| `threshold_for_pfa`, `pfa_for_threshold` | `detection/hypothesis_testing.py` | $\gamma=\sigma^2\ln(1/P_{fa})$ and its inverse |
+| `pd_nonfluctuating`, `pd_swerling1`, `pd_model` | `detection/hypothesis_testing.py` | $P_d$: Marcum Q and $P_{fa}^{1/(1+S)}$ |
+| `required_snr_db(pd, pfa, model)` | `detection/hypothesis_testing.py` | SNR for a given $P_d$ and $P_{fa}$ |
+| `roc_curve(snr_db, model)` | `detection/hypothesis_testing.py` | $(P_{fa},P_d)$ arrays |
+| `energy_detector_pd`, `matched_filter_detector_pd` | `detection/hypothesis_testing.py` | The two detectors of M5.5 |
+| `CFARConfig` | `detection/cfar.py` | Guard and training regions; `footprint`, `n_train` |
+| `ca_cfar_alpha`, `os_cfar_alpha`, `os_cfar_pfa`, `ca_cfar_pd_swerling1` | `detection/cfar.py` | Threshold factors and CA-CFAR $P_d$ |
+| `effective_training_cells(cfg, pulse, range_window, doppler_window)` | `detection/cfar.py` | $N_{eff}$ of M5.9 |
+| `noise_estimate_map`, `design_alpha`, `calibrate_alpha` | `detection/cfar.py` | Local estimate; theory $\alpha$; Monte Carlo $\alpha$ |
+| `cfar_detect(rd, cfg, pfa, kind, k, n_eff, alpha)` | `detection/cfar.py` | CA or OS detection on a map; returns `CFARResult` (detections, threshold map, $\alpha$) |
+| `fixed_threshold_detect`, `detections_to_peaks` | `detection/cfar.py` | The M4 detector; detected cells to `RDPeak` list (works with `estimate_targets` of M4) |
+
+The planned `energy_detector.py` and `matched_filter_detector.py` of the architecture were implemented inside `hypothesis_testing.py`, as they are short.
+
+```bash
+python scripts/run_detection_demo.py     # prints all tables above, saves results/figures/m5_*.png
+pytest                                   # 134 tests
+```
+
+## M5.12 Validation summary
+
+| Test group | What it proves | Result |
+| ---------- | -------------- | ------ |
+| Threshold | $\gamma\leftrightarrow P_{fa}$ round trip; noise-only rate equals $e^{-\gamma/\sigma^2}$ (10 %) | Pass |
+| $P_d$ formulas | $P_d=P_{fa}$ at $S=0$; monotone; required SNR 13.2 and 21.1 dB | Pass |
+| Monte Carlo $P_d$ | constant and fluctuating target agree with theory within 0.004 (400 000 trials) | Pass |
+| ROC | monotone, limits | Pass |
+| Detector comparison | matched filter needs $13.18-26.02$ dB; energy detector $>6$ dB worse; $N=1$ equal | Pass |
+| CFAR geometry | $N=140$; guard excluded; invalid sizes rejected | Pass |
+| CFAR factors | $\alpha_{CA}$ formula and $N\to\infty$ limit; OS product equals $P_{fa}$ to $10^{-6}$ | Pass |
+| CFAR on independent cells | false-alarm rate within 12 % for CA and OS | Pass |
+| Scale invariance | CFAR detections unchanged for $\times100$ noise; fixed threshold fails | Pass |
+| Noise step | CA-CFAR holds $10^{-4}$ on both sides of a 10 dB step | Pass |
+| Correlated map | design $\alpha$ over-alarms ($>1.4\times$); $N_{eff}$ within 25 %; calibration within 30 % | Pass |
+| Masking | CA misses the weak target, OS finds it | Pass |
+| End to end | three weak targets found by CA-CFAR | Pass |
+
+All 134 tests pass (111 from Milestones 1 to 4, and 23 new).
+
+## M5.13 Results
+
+| | |
+| --- | --- |
+| <img src="results/figures/m5_roc.png" alt="ROC curves" width="100%"> | <img src="results/figures/m5_pd_vs_snr.png" alt="Pd against SNR" width="100%"> |
+| **ROC curves.** Constant (solid) and fluctuating (dashed) target at four SNRs; black dots are Monte Carlo. | **$P_d$ against SNR.** Three false-alarm probabilities, both target models; the dots are Monte Carlo. |
+| <img src="results/figures/m5_detectors.png" alt="Matched filter against energy detector" width="100%"> | <img src="results/figures/m5_cfar_loss.png" alt="CFAR loss" width="100%"> |
+| **Matched filter against energy detector.** $N=400$; the dotted lines mark $P_d=0.9$, 8.1 dB apart. | **CFAR loss.** CA-CFAR $P_d$ for several $N$ (left) and the loss against $N$ (right). |
+| <img src="results/figures/m5_nonhomogeneous.png" alt="Changing noise level" width="100%"> | <img src="results/figures/m5_masking.png" alt="Masking" width="100%"> |
+| **Changing noise.** Power (grey), the two fixed thresholds and the CFAR thresholds; the CFAR thresholds follow the 10 dB step at 6 km. | **Masking.** The CA threshold rises by about 24 dB around the strong target and hides the weak one; OS-CFAR stays flat. |
+
+## M5.14 Summary table of key results
+
+| Quantity | Formula | Value |
+| -------- | ------- | ----- |
+| Optimal detector | $\lvert z\rvert^2>\gamma$ (NP, unknown phase) | |
+| Threshold | $\gamma=\sigma^2\ln(1/P_{fa})$ | 13.8 $\sigma^2$ at $10^{-6}$ |
+| $P_d$, constant target | $Q_1(\sqrt{2S},\sqrt{2\ln(1/P_{fa})})$ | 13.2 dB for 0.9 at $10^{-6}$ |
+| $P_d$, fluctuating target | $P_{fa}^{1/(1+S)}$ | 21.1 dB for 0.9 at $10^{-6}$ |
+| Matched filter against energy detector | $S_{out}=NS_1$ | 8.1 dB for $N=400$ |
+| Wrong noise level | $P_{fa}\to P_{fa}^{1/\kappa}$ | 0.25 for $\kappa=10$ at $10^{-6}$ |
+| CA-CFAR factor | $N(P_{fa}^{-1/N}-1)$ | 14.5 for $N=140$ at $10^{-6}$ |
+| OS-CFAR | $\prod(N-i)/(N-i+\alpha)$ | numerical |
+| CFAR loss (CA, $P_d=0.9$) | | 0.97 dB at $N=32$; 0.22 dB at $N=140$ |
+| Effective cells | $N^2/\sum\lvert\rho_{ij}\rvert^2$ | 25.9 of 140 (Hamming) |
+
+## M5.15 Formula sheet
+
+$$
+H_0:z=n,\quad H_1:z=Ae^{j\phi}+n,\qquad \Lambda=e^{-A^2/\sigma^2}I_0\!\Big(\frac{2A\lvert z\rvert}{\sigma^2}\Big)\ \Rightarrow\ \lvert z\rvert^2\gtrless\gamma
+$$
+
+$$
+P_{fa}=e^{-\gamma/\sigma^2},\qquad P_d^{(0)}=Q_1\Big(\sqrt{2S},\sqrt{2\ln\tfrac1{P_{fa}}}\Big),\qquad P_d^{(1)}=P_{fa}^{1/(1+S)}
+$$
+
+$$
+\text{CA: }\ \gamma=\frac{\alpha}{N}\sum_{i=1}^Nx_i,\quad \alpha=N\big(P_{fa}^{-1/N}-1\big),\quad P_d^{(1)}=\Big(1+\frac{\alpha}{N(1+S)}\Big)^{-N}
+$$
+
+$$
+\text{OS: }\ \gamma=\alpha\,x_{(k)},\quad P_{fa}=\prod_{i=0}^{k-1}\frac{N-i}{N-i+\alpha},\qquad
+N_{eff}=\frac{N^2}{\sum_{i,j}\lvert\rho_{ij}\rvert^2}
+$$
+
+## M5.16 Common mistakes and limitations
+
+**Common mistakes**
+- Using the textbook CFAR factor on a map whose cells are correlated. It gave 3 times the design false-alarm rate here.
+- Taking the "SNR" in the formulas as the input SNR. It is the SNR in the *cell* after all coherent gains (M3, M4).
+- Putting no guard cells: the target's own mainlobe raises the estimate and the target suppresses itself.
+- Designing for a constant target and then using it on aircraft: the fluctuating target needs 8 dB more at $P_d=0.9$ and $P_{fa}=10^{-6}$.
+- Using CA-CFAR next to other targets or at the edge of a clutter region; it masks. Use OS-CFAR there.
+- Quoting a per-cell $P_{fa}$ as a false alarm *per scan*: a map has $512\,000$ cells, so $P_{fa}=10^{-6}$ is still about 0.5 false alarms per map.
+
+**Limitations of Milestone 5**
+- The noise is Gaussian and white in the model. Real clutter is non-Gaussian with heavy tails (Milestone 7).
+- Only Swerling 0 and 1 targets. Swerling 2, 3 and 4 and non-coherent integration over scans are not treated.
+- $\alpha$ for OS-CFAR (and the check of CA) relies on Monte Carlo calibration, which needs about $100/P_{fa}$ cells; very small $P_{fa}$ (below $10^{-6}$) cannot be calibrated this way and would need a tail model.
+- Range edges use mirrored cells, which are correlated with real ones: the first and last 12 range cells are only approximately CFAR.
+- OS-CFAR with $k=0.75N$ was not optimised; $k$ is a trade-off between masking robustness and CFAR loss.
+- A strong target's sidelobes (M4.7) still raise the CFAR threshold around it, so weak neighbours in its row and column can be missed.
+
+**Next: Milestone 6 (Parameter estimation).** Once a target is detected we must estimate its delay and Doppler as accurately as possible. We will derive the maximum-likelihood estimator for each parameter, compute the Cramér-Rao lower bound (the best accuracy any unbiased estimator can reach) and check by Monte Carlo that our peak-interpolation estimators of M3 and M4 reach it.

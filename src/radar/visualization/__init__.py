@@ -7,6 +7,14 @@ from .channel_plots import (
     plot_received_pulse,
     plot_slow_time_phase,
 )
+from .detection_plots import (
+    plot_cfar_loss,
+    plot_detector_comparison,
+    plot_masking,
+    plot_nonhomogeneous,
+    plot_pd_vs_snr,
+    plot_roc,
+)
 from .doppler_plots import (
     plot_doppler_resolution,
     plot_doppler_windows,
@@ -33,6 +41,12 @@ from .signal_plots import (
 )
 
 __all__ = [
+    "plot_cfar_loss",
+    "plot_detector_comparison",
+    "plot_masking",
+    "plot_nonhomogeneous",
+    "plot_pd_vs_snr",
+    "plot_roc",
     "plot_doppler_resolution",
     "plot_doppler_windows",
     "plot_gain_cascade",
